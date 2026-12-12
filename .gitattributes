@@ -1,0 +1,13 @@
+# =================================================================================================
+# FILE: .gitattributes
+# Negative-space guard against Windows (\r\n) vs Linux Docker (\n) crashes. Forces Git on Windows 
+#   to store and check out all source/config/script files with Unix LF line endings so Linux 
+#   shebangs (#!/usr/bin/env python3) and ROS 2 launch/entrypoint scripts inside the container can
+# NEVER choke on \r.
+# ================================================================================================
+
+* text=auto eol=lf
+*.png binary
+*.npz binary
+*.onnx binary
+*.pt binary

@@ -1,0 +1,19 @@
+# ================================================================================================
+# FILE: .gitignore
+# BIG PICTURE:- Keeps the private Git repo lightweight and clean:
+#     - data/ holds gigabytes of recorded camera frames, .npz tensors, and .pt/.onnx weights
+#     - build/, install/, log/ are container compiler outputs
+#     - .tmp_*/ are our atomic transactional dataset staging folders (Step 10)
+# ================================================================================================
+data/*
+!data/.gitkeep
+
+ws/build/
+ws/install/
+ws/log/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.tmp_*/
+.vscode/

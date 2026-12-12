@@ -1,0 +1,18 @@
+# ================================================================================================
+# FILE: .editorconfig
+# BIG PICTURE:
+#   Tells VS Code (on Windows) to save every new file you create with LF line endings and UTF-8 
+#   encoding automatically—even before Git sees it.
+# ================================================================================================
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,xml,xacro,sdf,msg,srv,action}]
+indent_size = 2
