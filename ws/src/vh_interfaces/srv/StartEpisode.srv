@@ -1,0 +1,29 @@
+# ==================================================================================================
+# FILE: ws/src/vh_interfaces/srv/StartEpisode.srv
+# BIG PICTURE:
+#   Atomic episode-launch contract between `arena_supervisor.py` and C++17 `SimplexExecutorNode`
+#   (`/control/start_episode`).
+#
+#   Two critical upgrades over v1:
+#     1. Atomic Start: bundles `episode_id`, `mode`, `prompt_id` and `enable_shield` into one
+#        request, eliminating the v1 race between `/episode/info` and `/fsm/run_episode`.
+#     2. Negative-Space Anti-Cheating (Information Hiding): ground-truth block stiffness `k`,
+#        mass `m` and `target_bin` do NOT exist in this service or on ANY ROS topic! Neither the
+#        C++17 Expert FSM nor the VLA policy can ever leak hidden physics from the simulator.
+# ==================================================================================================
+
+uint8 MODE_EXPERT       = 0
+uint8 MODE_POLICY       = 1
+# Prompt IDs (matches PromptId enum 1-for-1):
+uint8 PROMPT_P_STIFF_0  = 0
+uint8 PROMPT_P_STIFF_1  = 1
+uint8 PROMPT_P_MASS_0   = 2
+uint8 PROMPT_P_MASS_1   = 3
+
+uint32 episode_id
+uint8 mode
+uint8 prompt_id
+bool enable_shield
+---
+bool accepted
+string message

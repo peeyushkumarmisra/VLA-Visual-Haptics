@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd"
+  schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!-- ===============================================================================================
+  FILE: ws/src/vh_interfaces/package.xml
+  BIG PICTURE:
+    Dedicated ROS 2 IDL contract package (`vh_interfaces`). Keeping `.msg` and `.srv` definitions in
+    their own zero-logic package lets C++17 nodes (`vh_control`, `vh_perception`) and Python ML /
+    supervision nodes (`vh_vla`) share compile-time typed binary contracts without circular builds.
+================================================================================================ -->
+<package format="3">
+  <name>vh_interfaces</name>
+  <version>0.1.0</version>
+  <description>Typed ROS 2 message and service contracts for Visual-Haptics VLA v2.</description>
+  <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+  <depend>std_msgs</depend>
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
