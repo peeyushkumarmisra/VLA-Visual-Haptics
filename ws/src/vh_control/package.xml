@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd"
+  schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!-- ===============================================================================================
+  FILE: ws/src/vh_control/package.xml
+  BIG PICTURE:
+    Modern C++17 real-time robotics package (`vh_control`). Houses our pure Sans-I/O C++17 core
+    library (`vh_control_core`: contracts, `system_spec.toml` loader, general URDF SE(3) kinematics,
+    Jacobian IK, HapticTracker, Simplex Shield and Expert FSM) plus our real-time ROS 2 / 1 kHz
+    `ros2_control` nodes in Phase 3.
+================================================================================================ -->
+<package format="3">
+  <name>vh_control</name>
+  <version>0.1.0</version>
+  <description>Modern C++17 real-time control, kinematics and Simplex safety core.</description>
+  <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>vh_interfaces</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
