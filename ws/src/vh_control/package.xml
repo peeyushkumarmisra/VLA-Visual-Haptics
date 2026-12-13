@@ -15,9 +15,21 @@
   <description>Modern C++17 real-time control, kinematics and Simplex safety core.</description>
   <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
   <license>Apache-2.0</license>
+
   <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <build_depend>eigen3_cmake_module</build_depend>
+  <build_export_depend>eigen3_cmake_module</build_export_depend>
+
+  <depend>eigen</depend>
+  <depend>urdfdom</depend>
+  <depend>urdfdom_headers</depend>
   <depend>vh_interfaces</depend>
+
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>vh_description</test_depend>
+  <test_depend>xacro</test_depend>
+
   <export>
     <build_type>ament_cmake</build_type>
   </export>
