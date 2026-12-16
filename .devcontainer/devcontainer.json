@@ -56,6 +56,8 @@
         "--volume=/usr/lib/wsl:/usr/lib/wsl" // :SP:
     ], // :SP:
     "containerEnv": { // :SP:
+        // empty on purpose: PIP_USER=1 from the Dockerfile stops pre-commit from installing its tools
+        "PIP_USER": "", // :SP:
         // WSLg display
         "DISPLAY": ":0", // :SP:
         "WAYLAND_DISPLAY": "wayland-0", // :SP:
