@@ -1,0 +1,161 @@
+<?xml version="1.0"?>
+<!-- open_manipulator_dual_cam.urdf.xacro (the full robot, with arm, ros2_control and cameras) -->
+<robot name="open_manipulator_x_dual_cam" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+    <!-- Arguments -->
+    <xacro:arg name="camera_parent"    default="link1"/>
+    <xacro:arg name="use_sim"          default="true"/>
+    <xacro:arg name="controllers_yaml" default=""/>
+
+    <xacro:property name="use_sim_flag" value="$(arg use_sim)"/>
+    <xacro:property name="ctrl_yaml"    value="$(arg controllers_yaml)"/>
+
+    <!-- Camera images: 2:1, scaled down to 224x112 tiles later -->
+    <xacro:property name="img_width_px"    value="448"/>
+    <xacro:property name="img_height_px"   value="224"/>
+    <xacro:property name="cam_rate_hz"     value="30"/>
+
+    <!-- cam_side: sees 140 x 70 mm around the block -->
+    <xacro:property name="side_hfov_rad"   value="0.4"/>
+    <xacro:property name="spawn_x_m"       value="0.20"/>
+    <xacro:property name="side_standoff_m" value="0.345"/> <!-- 0.140 / (2 * tan(0.2)) -->
+    <xacro:property name="side_height_m"   value="0.0325"/>
+
+    <!-- cam_top: sees the pedestal and both bins -->
+    <xacro:property name="top_hfov_rad"    value="1.2"/>
+    <xacro:property name="top_center_x_m"  value="0.15"/>
+    <xacro:property name="top_height_m"    value="0.45"/>
+
+    <!-- Includes: vendor Gazebo materials and our arm -->
+    <xacro:include
+        filename="$(find open_manipulator_description)/gazebo/open_manipulator_x.gazebo.xacro"/>
+    <xacro:include
+        filename="$(find vh_description)/urdf/open_manipulator_x_arm.urdf.xacro"/>
+
+    <!-- World and arm -->
+    <link name="world"/>
+    <joint name="world_fixed" type="fixed">
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <parent link="world"/>
+        <child link="link1"/>
+    </joint>
+
+    <xacro:open_manipulator_x_arm prefix=""/>
+    <xacro:open_manipulator_x_gazebo prefix=""/>
+
+    <!-- Macro: position-controlled joint -->
+    <xacro:macro name="position_joint_iface" params="name">
+        <joint name="${name}">
+            <command_interface name="position"/>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+            <state_interface name="effort"/>
+        </joint>
+    </xacro:macro>
+
+    <!-- Macro: effort-controlled joint -->
+    <xacro:macro name="effort_joint_iface" params="name">
+        <joint name="${name}" mimic="false">
+            <command_interface name="effort"/>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+            <state_interface name="effort"/>
+        </joint>
+    </xacro:macro>
+
+    <!-- ros2_control: arm by position, each finger by effort -->
+    <xacro:if value="${use_sim_flag}">
+        <ros2_control name="OpenManipulatorXSimSystem" type="system">
+            <hardware>
+                <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+            </hardware>
+            <xacro:position_joint_iface name="joint1"/>
+            <xacro:position_joint_iface name="joint2"/>
+            <xacro:position_joint_iface name="joint3"/>
+            <xacro:position_joint_iface name="joint4"/>
+            <xacro:effort_joint_iface   name="gripper_left_joint"/>
+            <xacro:effort_joint_iface   name="gripper_right_joint"/>
+        </ros2_control>
+
+        <!-- Gazebo plugin: only when controllers_yaml is given -->
+        <xacro:if value="${ctrl_yaml != ''}">
+            <gazebo>
+                <plugin filename="gz_ros2_control-system"
+                        name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+                    <parameters>${ctrl_yaml}</parameters>
+                </plugin>
+            </gazebo>
+        </xacro:if>
+    </xacro:if>
+
+    <!-- Macro: one fixed RGB camera -->
+    <xacro:macro name="fixed_rgb_camera" params="name parent xyz rpy hfov">
+        <!-- Housing: no collision, so it never blocks the arm -->
+        <link name="${name}_link">
+            <visual>
+                <origin xyz="-0.015 0 0" rpy="0 0 0"/>
+                <geometry><box size="0.02 0.03 0.02"/></geometry>
+            </visual>
+            <inertial>
+                <mass value="0.001"/>
+                <inertia ixx="1e-7" iyy="1e-7" izz="1e-7" ixy="0" ixz="0" iyz="0"/>
+            </inertial>
+        </link>
+
+        <joint name="${name}_mount_joint" type="fixed">
+            <parent link="${parent}"/>
+            <child link="${name}_link"/>
+            <origin xyz="${xyz}" rpy="${rpy}"/>
+        </joint>
+
+        <!-- Optical frame: Z forward, X right, Y down (REP 103) -->
+        <link name="${name}_optical_frame"/>
+        <joint name="${name}_optical_joint" type="fixed">
+            <parent link="${name}_link"/>
+            <child link="${name}_optical_frame"/>
+            <origin xyz="0 0 0" rpy="${-pi/2} 0 ${-pi/2}"/>
+        </joint>
+
+        <!-- Sensor -->
+        <gazebo reference="${name}_link">
+            <sensor name="${name}" type="camera">
+                <always_on>true</always_on>
+                <update_rate>${cam_rate_hz}</update_rate>
+                <visualize>true</visualize>
+                <topic>${name}/image</topic>
+                <gz_frame_id>${name}_optical_frame</gz_frame_id>
+                <camera>
+                    <horizontal_fov>${hfov}</horizontal_fov>
+                    <image>
+                        <width>${img_width_px}</width>
+                        <height>${img_height_px}</height>
+                        <format>R8G8B8</format>
+                    </image>
+                    <clip><near>0.02</near><far>3.0</far></clip>
+                    <noise>
+                        <type>gaussian</type>
+                        <mean>0.0</mean>
+                        <stddev>0.007</stddev>
+                    </noise>
+                </camera>
+            </sensor>
+        </gazebo>
+    </xacro:macro>
+
+    <!-- cam_side: looks along -X, so the finger gap runs across the image -->
+    <xacro:fixed_rgb_camera
+        name="cam_side"
+        parent="$(arg camera_parent)"
+        xyz="${spawn_x_m + side_standoff_m} 0 ${side_height_m}"
+        rpy="0 0 ${pi}"
+        hfov="${side_hfov_rad}"/>
+
+    <!-- cam_top: looks straight down -->
+    <xacro:fixed_rgb_camera
+        name="cam_top"
+        parent="$(arg camera_parent)"
+        xyz="${top_center_x_m} 0 ${top_height_m}"
+        rpy="0 ${pi/2} 0"
+        hfov="${top_hfov_rad}"/>
+
+</robot>

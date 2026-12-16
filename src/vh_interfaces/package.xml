@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd"
+    schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!-- package.xml: ROS 2 dependencies of vh_interfaces, the messages and service. -->
+<package format="3">
+    <!-- Package -->
+    <name>vh_interfaces</name>
+    <version>0.1.0</version>
+    <description>Typed ROS 2 message and service contracts for Visual-Haptics VLA v2.</description>
+    <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+    <license>MIT</license>
+
+    <!-- Build tools -->
+    <buildtool_depend>ament_cmake</buildtool_depend>
+    <buildtool_depend>rosidl_default_generators</buildtool_depend>
+
+    <!-- Dependencies -->
+    <depend>std_msgs</depend>
+    <exec_depend>rosidl_default_runtime</exec_depend>
+
+    <!-- Tests -->
+    <test_depend>ament_cmake_pytest</test_depend>
+
+    <!-- Marks this as an interface package -->
+    <member_of_group>rosidl_interface_packages</member_of_group>
+
+    <!-- Export -->
+    <export>
+        <build_type>ament_cmake</build_type>
+    </export>
+</package>

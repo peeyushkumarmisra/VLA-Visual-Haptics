@@ -1,0 +1,31 @@
+# pyproject.toml: settings for Black, Ruff and pytest. Python packages live in requirements.txt.
+# --- Baseline ---
+[tool.black] # :ST:
+line-length = 99 # :ST:
+target-version = ["py312"] # :ST:
+# compact: Black joins short collections onto one line even with a trailing comma
+skip-magic-trailing-comma = true # :ST:
+
+[tool.ruff] # :ST:
+line-length = 99 # :ST:
+target-version = "py312" # :ST:
+
+[tool.ruff.lint] # :ST:
+# PLR2004 flags raw numbers in comparisons, backing the "no hard-coded numbers" rule
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "N", "PLR2004"] # :ST:
+
+[tool.ruff.lint.isort] # :ST:
+# matches Black's compact mode when sorting imports
+split-on-trailing-comma = false # :ST:
+
+[tool.pytest.ini_options] # :ST:
+testpaths = ["tests"] # :ST:
+# tag GPU-only tests with @pytest.mark.gpu; CI on GitHub has no GPU and skips them
+markers = ["gpu: needs the GTX 1650"] # :ST:
+# --- Project additions ---
+[tool.ruff.lint.per-file-ignores] # :SP:
+# older findings that need a code change; delete an entry once its file is fixed
+".devcontainer/verify_env.py" = ["PLR2004", "SIM108"] # :SP:
+"src/vh_vla/vh_vla/core/contracts.py" = ["E501", "PLR2004", "UP035"] # :SP:
+# contracts.py can only be imported after sys.path is extended
+"src/vh_interfaces/test/test_interfaces.py" = ["E402"] # :SP:

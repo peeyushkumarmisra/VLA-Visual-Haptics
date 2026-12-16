@@ -1,0 +1,80 @@
+// devcontainer.json: tells VS Code how to build, open and set up this project's container.
+{
+    // --- Baseline ---
+    // same UID as your WSL user, so files made in the container aren't owned by root
+    "remoteUser": "ubuntu", // :ST:
+    // after each (re)build: refresh apt lists, then install the ROS deps in every package.xml
+    // (skipped until the project has a src/ folder)
+    "onCreateCommand": "[ ! -d src ] || (sudo apt-get update && rosdep update && rosdep install --from-paths src --ignore-src -y -r)", // :ST:
+    // then switch on Git LFS and the pre-commit hook
+    "postCreateCommand": "git lfs install && pre-commit install", // :ST:
+    "customizations": { // :ST:
+        "vscode": { // :ST:
+            "extensions": [ // :ST:
+                "ms-python.python", // :ST:
+                "ms-python.black-formatter", // :ST:
+                "charliermarsh.ruff", // :ST:
+                "ms-vscode.cpptools", // :ST:
+                "redhat.vscode-yaml", // :ST:
+                "tamasfe.even-better-toml", // :ST:
+                "EditorConfig.EditorConfig" // :ST:
+                // --- Project additions ---
+            ] // :ST:
+        } // :ST:
+    }, // :ST:
+    // --- Project additions ---
+    // VS Code's label
+    "name": "VLA-RT1", // :SP:
+    // builds the image under our own name; given a Dockerfile, VS Code would pick vsc-<folder>-<hash>.
+    // runs each time the project opens, but takes seconds when nothing changed
+    "initializeCommand": ["docker", "build", "--tag=vla_haptic_rt1", "--file=.devcontainer/Dockerfile", "."], // :SP:
+    "image": "vla_haptic_rt1", // :SP:
+    // opened from WSL, VS Code would add a renamed copy just to match the UID; ubuntu already has 1000
+    "updateRemoteUserUID": false, // :SP:
+    // the project folder is the colcon workspace
+    "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/ws,type=bind", // :SP:
+    "workspaceFolder": "/workspace/ws", // :SP:
+    "mounts": [ // :SP:
+        // recorded episodes and weights
+        "source=${localWorkspaceFolder}/data,target=/workspace/data,type=bind", // :SP:
+        // build output stays on a Linux disk, so builds are fast even from the C drive
+        "source=vla-rt1-build,target=/workspace/ws/build,type=volume", // :SP:
+        "source=vla-rt1-install,target=/workspace/ws/install,type=volume", // :SP:
+        "source=vla-rt1-log,target=/workspace/ws/log,type=volume" // :SP:
+    ], // :SP:
+    "runArgs": [ // :SP:
+        // the container's name in Docker Desktop
+        "--name=vla-rt1", // :SP:
+        // the GTX 1650, for PyTorch and ONNX
+        "--gpus=all", // :SP:
+        // shared memory for camera images and PyTorch data loaders
+        "--ipc=host", // :SP:
+        // Gazebo windows and AMD rendering through WSLg
+        "--device=/dev/dxg", // :SP:
+        "--volume=/tmp/.X11-unix:/tmp/.X11-unix", // :SP:
+        "--volume=/mnt/wslg:/mnt/wslg", // :SP:
+        "--volume=/usr/lib/wsl:/usr/lib/wsl" // :SP:
+    ], // :SP:
+    "containerEnv": { // :SP:
+        // WSLg display
+        "DISPLAY": ":0", // :SP:
+        "WAYLAND_DISPLAY": "wayland-0", // :SP:
+        "XDG_RUNTIME_DIR": "/mnt/wslg/runtime-dir", // :SP:
+        "QT_X11_NO_MITSHM": "1", // :SP:
+        // Gazebo renders on the AMD chip, the GTX 1650 stays free for CUDA;
+        // set MESA_ADAPTER=NVIDIA on a PC without an AMD chip
+        "GALLIUM_DRIVER": "d3d12", // :SP:
+        "MESA_D3D12_DEFAULT_ADAPTER_NAME": "${localEnv:MESA_ADAPTER:AMD}", // :SP:
+        "LD_LIBRARY_PATH": "/usr/lib/wsl/lib", // :SP:
+        "NVIDIA_VISIBLE_DEVICES": "all", // :SP:
+        "NVIDIA_DRIVER_CAPABILITIES": "compute,graphics,utility", // :SP:
+        // less wasted space in 4 GB of VRAM
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True", // :SP:
+        // two CPU threads for math libraries, so Gazebo's 1 kHz physics keeps up
+        "OMP_NUM_THREADS": "2", // :SP:
+        "MKL_NUM_THREADS": "2", // :SP:
+        // ROS 2 traffic stays inside this container
+        "ROS_DOMAIN_ID": "42", // :SP:
+        "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST" // :SP:
+    } // :SP:
+}
