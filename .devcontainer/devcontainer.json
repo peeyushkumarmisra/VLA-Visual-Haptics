@@ -5,7 +5,7 @@
     "remoteUser": "ubuntu", // :ST:
     // after each (re)build: refresh apt lists, then install the ROS deps in every package.xml
     // (skipped until the project has a src/ folder)
-    "onCreateCommand": "[ ! -d src ] || (sudo apt-get update && rosdep update && rosdep install --from-paths src --ignore-src -y -r)", // :ST:
+        "onCreateCommand": "[ ! -d src ] || (sudo apt-get update; rosdep update && rosdep install --from-paths src --ignore-src -y -r)", // :SP:
     // then switch on Git LFS and the pre-commit hook
     "postCreateCommand": "git lfs install && pre-commit install", // :ST:
     "customizations": { // :ST:
