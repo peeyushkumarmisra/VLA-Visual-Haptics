@@ -38,16 +38,14 @@ def _find_params_yaml() -> Path:
     Purpose:    Locates root params.yaml from the source tree or installed vh_vla share directory.
     Input:      None.
     Output:     Path to params.yaml.
-    Complexity: O(1) time, O(1) memory.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
     Hazards:    FileNotFoundError if params.yaml cannot be located.
     """
-    repo_root = Path(__file__).resolve().parents[3] / "params.yaml"
-    if repo_root.is_file():
-        return repo_root
-    installed = Path(__file__).resolve().parents[1] / "config" / "params.yaml"
-    if installed.is_file():
-        return installed
-    raise FileNotFoundError(f"params.yaml not found at {repo_root} or {installed}")
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent / "params.yaml", parent / "config" / "params.yaml"):
+            if candidate.is_file():
+                return candidate
+    raise FileNotFoundError("params.yaml not found in any parent directory")
 
 
 class TestStep11And12MlPipeline(unittest.TestCase):

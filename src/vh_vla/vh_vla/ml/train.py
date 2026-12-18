@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import math
 import random
 from pathlib import Path
@@ -32,6 +33,7 @@ from vh_vla.ml.tokenizer_and_data import (
     split_by_episode,
 )
 
+LOGGER = logging.getLogger(__name__)
 DEFAULT_NUM_WORKERS = 2
 DEFAULT_SEED = 0
 OVERFIT_LOG_INTERVAL = 25
@@ -45,13 +47,14 @@ def _default_params_yaml() -> Path:
     Purpose:    Resolves the default params.yaml path from repository root or installed vh_vla.
     Input:      None.
     Output:     Path to params.yaml.
-    Complexity: O(1) time, O(1) memory.
-    Hazards:    Returns the installed fallback path even before install.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
+    Hazards:    Returns a fallback path if params.yaml is absent before CLI validation.
     """
-    repo_root = Path(__file__).resolve().parents[4] / "params.yaml"
-    if repo_root.is_file():
-        return repo_root
-    return Path(__file__).resolve().parents[2] / "config" / "params.yaml"
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent / "params.yaml", parent / "config" / "params.yaml"):
+            if candidate.is_file():
+                return candidate
+    return Path("params.yaml")
 
 
 def load_trained_run(
@@ -241,7 +244,7 @@ def _run_overfit_check(
         scaler.update()
         if step == 1 or step % OVERFIT_LOG_INTERVAL == ZERO_VALUE:
             acc = float((logits.argmax(-1).cpu() == first_batch["tokens"]).float().mean())
-            print(f"overfit step {step:3d} | CE={parts['ce'].item():.4f} | acc={acc:.3f}")
+            LOGGER.info("overfit step %3d | CE=%.4f | acc=%.3f", step, parts["ce"].item(), acc)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -281,6 +284,7 @@ def main() -> None:
     Complexity: O(epochs * N_train * forward_backward).
     Hazards:    ContractViolationError on invalid params.yaml or empty dataset split.
     """
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     args = _parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -346,6 +350,13 @@ def main() -> None:
     warmup_steps = max(1, round(ml.warmup_ratio * total_steps))
 
     def lr_mult(step_idx: int) -> float:
+        """
+        Purpose:    Computes linear warm-up followed by cosine decay learning-rate multiplier.
+        Input:      step_idx int, 0-based optimizer step count.
+        Output:     float multiplier in [0.0, 1.0].
+        Complexity: O(1) time, O(1) memory.
+        Hazards:    None.
+        """
         if step_idx < warmup_steps:
             return float(step_idx + 1) / float(warmup_steps)
         prog = (step_idx - warmup_steps) / float(max(1, total_steps - warmup_steps))
@@ -412,10 +423,14 @@ def main() -> None:
                 [epoch, val_m["ce"], val_m["grip"], val_m["tok_acc"], val_m["route_acc"]]
             )
             log_fh.flush()
-            print(
-                f"Epoch {epoch:02d}/{epochs:02d} | val_ce={val_m['ce']:.4f} "
-                f"| tok_acc={val_m['tok_acc']:.3f} | route_acc={val_m['route_acc']:.3f} "
-                f"| overgrip_n={val_m['grip']:.4f}"
+            LOGGER.info(
+                "Epoch %02d/%02d | val_ce=%.4f | tok_acc=%.3f | route_acc=%.3f | overgrip_n=%.4f",
+                epoch,
+                epochs,
+                val_m["ce"],
+                val_m["tok_acc"],
+                val_m["route_acc"],
+                val_m["grip"],
             )
 
             payload = {

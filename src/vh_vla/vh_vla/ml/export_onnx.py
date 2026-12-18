@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import logging
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from torch import nn
 from vh_vla.core.contracts import MlSpec, SystemConfig, invariant
 from vh_vla.ml.train import load_trained_run
 
+LOGGER = logging.getLogger(__name__)
 DEFAULT_INTRA_THREADS = 2
 INTER_OP_THREADS = 1
 DEFAULT_AUDIT_TRIALS = 30
@@ -37,13 +39,14 @@ def _default_params_yaml() -> Path:
     Purpose:    Resolves the default params.yaml path from repository root or installed vh_vla.
     Input:      None.
     Output:     Path to params.yaml.
-    Complexity: O(1) time, O(1) memory.
-    Hazards:    Returns the installed fallback path even before install.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
+    Hazards:    Returns a fallback path if params.yaml is absent before CLI validation.
     """
-    repo_root = Path(__file__).resolve().parents[4] / "params.yaml"
-    if repo_root.is_file():
-        return repo_root
-    return Path(__file__).resolve().parents[2] / "config" / "params.yaml"
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent / "params.yaml", parent / "config" / "params.yaml"):
+            if candidate.is_file():
+                return candidate
+    return Path("params.yaml")
 
 
 def create_ort_session(
@@ -167,9 +170,15 @@ def audit_and_benchmark(
 
     p50 = float(np.percentile(latencies_ms, PCT_P50)) if latencies_ms else 0.0
     p95 = float(np.percentile(latencies_ms, PCT_P95)) if latencies_ms else 0.0
-    print(
-        f"  [{onnx_path.name}] provider={sess.get_providers()[0]} | max_diff={max_diff:.5f} "
-        f"| bin_match={exact_bins}/{num_trials} | p50={p50:.1f} ms | p95={p95:.1f} ms"
+    LOGGER.info(
+        "  [%s] provider=%s | max_diff=%.5f | bin_match=%d/%d | p50=%.1f ms | p95=%.1f ms",
+        onnx_path.name,
+        sess.get_providers()[0],
+        max_diff,
+        exact_bins,
+        num_trials,
+        p50,
+        p95,
     )
     # CONTRACT
     if "fp32" in onnx_path.name:
@@ -185,6 +194,7 @@ def main() -> None:
     Complexity: O(export + audit_trials * forward).
     Hazards:    ContractViolationError if FP32 parity check fails.
     """
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--params", default=str(_default_params_yaml()))

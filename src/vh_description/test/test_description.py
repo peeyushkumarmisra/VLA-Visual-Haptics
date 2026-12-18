@@ -36,16 +36,17 @@ def _find_params_yaml(urdf_dir: Path) -> Path:
     Purpose:    Locates root params.yaml from the workspace or installed vh_vla share folder.
     Input:      urdf_dir Path, resolved urdf directory of vh_description.
     Output:     Path, existing params.yaml file.
-    Complexity: O(1) time, O(1) memory.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
     Hazards:    AssertionError when params.yaml cannot be found in source or install share.
     """
-    repo_params = urdf_dir.parents[2] / "params.yaml"
-    if repo_params.is_file():
-        return repo_params
+    for parent in urdf_dir.parents:
+        candidate = parent / "params.yaml"
+        if candidate.is_file():
+            return candidate
     installed_params = Path(get_package_share_directory("vh_vla")) / "config" / "params.yaml"
     # CONTRACT
     if not installed_params.is_file():
-        raise AssertionError(f"Missing params.yaml at {repo_params} and {installed_params}")
+        raise AssertionError(f"Missing params.yaml above {urdf_dir} and at {installed_params}")
     return installed_params
 
 

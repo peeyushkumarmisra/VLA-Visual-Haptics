@@ -70,7 +70,7 @@ def _resolve_params_yaml(explicit_path: str | None) -> Path:
                 or repository root.
     Input:      explicit_path str | None, optional CLI override path.
     Output:     Path pointing to an existing params.yaml file.
-    Complexity: O(1) time, O(1) memory.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
     Hazards:    FileNotFoundError if params.yaml cannot be located in any standard path.
     """
     if explicit_path:
@@ -81,10 +81,11 @@ def _resolve_params_yaml(explicit_path: str | None) -> Path:
     installed = Path(get_package_share_directory("vh_vla")) / "config" / "params.yaml"
     if installed.is_file():
         return installed
-    repo_root = Path(__file__).resolve().parents[3] / "params.yaml"
-    if repo_root.is_file():
-        return repo_root
-    raise FileNotFoundError(f"params.yaml not found at {installed} or {repo_root}")
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "params.yaml"
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"params.yaml not found at {installed} or any parent directory")
 
 
 def _sample_intervals(

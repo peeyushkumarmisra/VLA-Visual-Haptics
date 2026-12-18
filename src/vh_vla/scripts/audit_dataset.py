@@ -12,11 +12,13 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import logging
 from pathlib import Path
 
 import numpy as np
 from vh_vla.core.contracts import SystemConfig, invariant
 
+LOGGER = logging.getLogger(__name__)
 JOINT_NAMES = ("dq1_rad", "dq2_rad", "dq3_rad", "dq4_rad")
 RULE_A_TOLERANCE_N = 1.0e-6
 ACTION_BOUND_PERCENTILE = 99.9
@@ -29,13 +31,14 @@ def _default_params_yaml() -> Path:
     Purpose:    Resolves the default params.yaml path from repository root or installed vh_vla.
     Input:      None.
     Output:     Path to params.yaml.
-    Complexity: O(1) time, O(1) memory.
-    Hazards:    Returns the repo-root fallback even before install so CLI errors remain clear.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
+    Hazards:    Returns a clear fallback path if params.yaml is not found before CLI validation.
     """
-    repo_root = Path(__file__).resolve().parents[3] / "params.yaml"
-    if repo_root.is_file():
-        return repo_root
-    return Path(__file__).resolve().parents[1] / "config" / "params.yaml"
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent / "params.yaml", parent / "config" / "params.yaml"):
+            if candidate.is_file():
+                return candidate
+    return Path("params.yaml")
 
 
 def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
@@ -43,7 +46,7 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
     Purpose:    Audits all recorded episodes inside split_dir for crash remnants, finite targets
                 and Rule-A compliance, optionally writing symmetric tokenizer bounds.
     Input:      split_dir Path, cfg SystemConfig from params.yaml, write_limits bool.
-    Output:     None (prints summary and optionally writes split_dir/action_limits.json).
+    Output:     None (logs summary and optionally writes split_dir/action_limits.json).
     Complexity: O(E * T) in episodes E and per-episode steps T.
     Hazards:    ContractViolationError on crash folders, missing episodes, NaN or Rule-A violation.
     """
@@ -91,8 +94,10 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
     invariant(usable_count > 0, f"Zero usable episodes passed audit in {split_dir}")
     all_dq = np.concatenate(usable_dq, axis=0)
 
-    print(f"Audit PASSED on {split_dir}: {usable_count}/{len(ep_dirs)} usable episodes")
-    print(f"  Balanced cells covered: {len(cell_counts)} | Total 5 Hz transitions: {len(all_dq)}")
+    LOGGER.info("Audit PASSED on %s: %d/%d usable episodes", split_dir, usable_count, len(ep_dirs))
+    LOGGER.info(
+        "  Balanced cells covered: %d | Total 5 Hz transitions: %d", len(cell_counts), len(all_dq)
+    )
 
     if write_limits:
         limits: dict[str, dict[str, float]] = {}
@@ -111,7 +116,7 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
         }
         out_path = split_dir / "action_limits.json"
         out_path.write_text(json.dumps(limits, indent=JSON_INDENT), encoding="utf-8")
-        print(f"  Wrote 256-bin tokenizer bounds -> {out_path}")
+        LOGGER.info("  Wrote 256-bin tokenizer bounds -> %s", out_path)
 
 
 def main() -> None:
@@ -122,6 +127,7 @@ def main() -> None:
     Complexity: O(E * T) in episodes and steps.
     Hazards:    ContractViolationError on failed audit or invalid params.yaml.
     """
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser()
     parser.add_argument("--split-dir", required=True)
     parser.add_argument("--params", default=str(_default_params_yaml()))

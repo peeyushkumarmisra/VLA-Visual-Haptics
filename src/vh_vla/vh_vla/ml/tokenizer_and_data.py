@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import logging
 import random
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from torch.utils.data import Dataset
 
 from vh_vla.core.contracts import EpisodePhase, MlSpec, PromptId, SystemConfig, invariant
 
+LOGGER = logging.getLogger(__name__)
 ACTION_NAMES = ("dq1_rad", "dq2_rad", "dq3_rad", "dq4_rad", "grip_force_n")
 UINT8_MAX = 255.0
 HALF_BIN_OFFSET = 0.5
@@ -45,13 +47,14 @@ def _default_params_yaml() -> Path:
     Purpose:    Resolves the default params.yaml path from repository root or installed vh_vla.
     Input:      None.
     Output:     Path to params.yaml.
-    Complexity: O(1) time, O(1) memory.
-    Hazards:    Returns the installed fallback path even before install.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
+    Hazards:    Returns a fallback path if params.yaml is absent before CLI validation.
     """
-    repo_root = Path(__file__).resolve().parents[4] / "params.yaml"
-    if repo_root.is_file():
-        return repo_root
-    return Path(__file__).resolve().parents[2] / "config" / "params.yaml"
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent / "params.yaml", parent / "config" / "params.yaml"):
+            if candidate.is_file():
+                return candidate
+    return Path("params.yaml")
 
 
 def preprocess_frames(frames_rgb: np.ndarray, ml: MlSpec) -> np.ndarray:
@@ -494,6 +497,7 @@ def main() -> None:
     Complexity: O(P * embed_dim) plus SentenceTransformer forward pass.
     Hazards:    ContractViolationError on invalid params.yaml.
     """
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description="Cache MiniLM prompt embeddings from params.yaml")
     parser.add_argument("--params", default=str(_default_params_yaml()))
     parser.add_argument("--out", default="/workspace/data/prompt_embeddings.npz")
@@ -501,7 +505,7 @@ def main() -> None:
     args = parser.parse_args()
     cfg = SystemConfig.from_yaml(Path(args.params))
     cache_prompt_embeddings(cfg, Path(args.out), offline_deterministic=args.offline)
-    print(f"Cached {len(cfg.prompts)} prompt embeddings -> {args.out}")
+    LOGGER.info("Cached %d prompt embeddings -> %s", len(cfg.prompts), args.out)
 
 
 if __name__ == "__main__":

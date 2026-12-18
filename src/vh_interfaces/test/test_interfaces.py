@@ -31,16 +31,17 @@ def _find_params_yaml() -> Path:
     Purpose:    Locates root params.yaml from the workspace or installed vh_vla share folder.
     Input:      None.
     Output:     Path, existing params.yaml file.
-    Complexity: O(1) time, O(1) memory.
+    Complexity: O(d) time, O(1) memory, d = directory depth.
     Hazards:    AssertionError when params.yaml cannot be found in source or install share.
     """
-    repo_params = Path(__file__).resolve().parents[3] / "params.yaml"
-    if repo_params.is_file():
-        return repo_params
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "params.yaml"
+        if candidate.is_file():
+            return candidate
     installed_params = Path(get_package_share_directory("vh_vla")) / "config" / "params.yaml"
     # CONTRACT
     if not installed_params.is_file():
-        raise AssertionError(f"Missing params.yaml at {repo_params} and {installed_params}")
+        raise AssertionError(f"Missing params.yaml in workspace or at {installed_params}")
     return installed_params
 
 
