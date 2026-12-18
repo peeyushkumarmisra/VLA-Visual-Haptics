@@ -23,6 +23,7 @@ if(BUILD_TESTING)
     find_package(ament_cmake_pytest REQUIRED)
     # the ENV line turns on array size checks in Python messages
     ament_add_pytest_test(test_interfaces test/test_interfaces.py
+        APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/../vh_vla
         TIMEOUT 30
         ENV ROS_PYTHON_CHECK_FIELDS=1
     )

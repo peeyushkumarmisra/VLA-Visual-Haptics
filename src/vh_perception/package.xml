@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd"
+    schematypens="http://www.w3.org/2001/XMLSchema"?>
+<!-- package.xml: ROS 2 dependencies of vh_perception, the C++17 dual-camera perception node. -->
+<package format="3">
+    <!-- Package -->
+    <name>vh_perception</name>
+    <version>0.1.0</version>
+    <description>
+        Single-process C++17 dual-camera stitcher and stateless FOV-aware HSV probe node.
+    </description>
+    <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+    <license>MIT</license>
+
+    <!-- Build tool -->
+    <buildtool_depend>ament_cmake</buildtool_depend>
+
+    <!-- Dependencies -->
+    <depend>cv_bridge</depend>
+    <depend>libopencv-dev</depend>
+    <depend>message_filters</depend>
+    <depend>rclcpp</depend>
+    <depend>sensor_msgs</depend>
+    <depend>std_msgs</depend>
+    <depend>vh_control</depend>
+    <depend>vh_interfaces</depend>
+
+    <!-- Tests -->
+    <test_depend>ament_cmake_gtest</test_depend>
+
+    <!-- Export -->
+    <export>
+        <build_type>ament_cmake</build_type>
+    </export>
+</package>

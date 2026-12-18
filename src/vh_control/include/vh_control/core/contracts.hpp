@@ -1,6 +1,6 @@
 /**
  * contracts.hpp
- * What:  Shared enums, value types and checks that all C++ code in this project relies on.
+ * What:  Shared enums, fixed-size value types and checks that all C++ code relies on.
  * Core:  invariant, require_finite, require_joint_angles, require_finger_pair, opposite_bin
  * Shell: none
  */
@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -16,13 +17,22 @@
 
 namespace vh_control::core {
 
-/** Raised when our own code or config breaks a rule that must always hold. */
+/** Compile-time array dimensions verified against params.yaml fixed values at startup. */
+inline constexpr std::size_t kArmDof = 4;
+inline constexpr std::size_t kFingerDof = 2;
+inline constexpr std::size_t kSpatialXyDim = 2;
+inline constexpr std::size_t kHsvChannels = 3;
+inline constexpr std::size_t kPromptCount = 4;
+inline constexpr std::size_t kRetreatRiseSteps = 5;
+inline constexpr std::uint8_t kUnknownClassCode = 255;
+
+/** Raised when our own code or params.yaml breaks a rule that must always hold. */
 class ContractViolationError : public std::runtime_error {
   public:
     /**
      * Purpose:    Carries the reason for the stop to whoever catches it.
      * Input:      message string, says what went wrong.
-     * Output:     The exception object.
+     * Output:     ContractViolationError exception object.
      * Complexity: O(n) time, O(n) memory, n = message length.
      * Hazards:    None.
      */
@@ -35,18 +45,20 @@ class ContractViolationError : public std::runtime_error {
  *             message string_view, says what went wrong.
  * Output:     None.
  * Complexity: O(1) time, O(1) memory when the check passes.
- * Hazards:    ContractViolationError when condition is false. Callers that glue strings together
- *             pay for it on every call, even when the check passes.
+ * Hazards:    ContractViolationError when condition is false. Callers that build strings pay for
+ *             that allocation even when the check passes.
  */
 inline void invariant(bool condition, std::string_view message) {
     // NEGATIVE SPACE
     if (!condition) {
-        throw ContractViolationError("INVARIANT VIOLATED: " + std::string(message));
+        std::string full("INVARIANT VIOLATED: ");
+        full.append(message);
+        throw ContractViolationError(full);
     }
 }
 
 /**
- * Purpose:    Keeps NaN and Inf out of commands and the config, where they would spread silently.
+ * Purpose:    Keeps NaN and Inf out of commands and config, where they would spread silently.
  * Input:      value double, any unit.
  *             name string_view, label used in the error.
  * Output:     double, same value and unit.
@@ -56,16 +68,21 @@ inline void invariant(bool condition, std::string_view message) {
 inline double require_finite(double value, std::string_view name) {
     // CONTRACT
     if (!std::isfinite(value)) {
-        throw ContractViolationError("INVARIANT VIOLATED: " + std::string(name) +
-                                     " must be finite, got non-finite double");
+        std::string msg("INVARIANT VIOLATED: ");
+        msg.append(name);
+        msg.append(" must be finite, got non-finite double");
+        throw ContractViolationError(msg);
     }
     return value;
 }
 
-/** JointAngles: the 4 arm joints in rad. FingerPair: left and right finger in m. */
+/** Fixed-length stack value types for real-time loops without heap allocation. */
 // TYPED
-using JointAngles = std::array<double, 4>;
-using FingerPair = std::array<double, 2>;
+using JointAngles = std::array<double, kArmDof>;
+using FingerPair = std::array<double, kFingerDof>;
+using PlanarXY = std::array<double, kSpatialXyDim>;
+using HsvTriple = std::array<double, kHsvChannels>;
+using RiseHeights = std::array<double, kRetreatRiseSteps>;
 
 /** Closed range [low, high]. The unit depends on where it is used. */
 // TYPED
@@ -75,7 +92,7 @@ struct Interval {
 };
 
 /**
- * Purpose:    Checks a whole arm pose before it is used.
+ * Purpose:    Checks a whole arm pose before it enters kinematics or trajectory generation.
  * Input:      q (4,) double rad.
  *             name string_view, label used in the error.
  * Output:     (4,) double rad, same values.
@@ -85,13 +102,17 @@ struct Interval {
 inline JointAngles require_joint_angles(const JointAngles& q, std::string_view name) {
     // CONTRACT
     for (std::size_t idx = 0; idx < q.size(); ++idx) {
-        require_finite(q[idx], std::string(name) + "[" + std::to_string(idx) + "]");
+        std::string label(name);
+        label.push_back('[');
+        label.append(std::to_string(idx));
+        label.push_back(']');
+        require_finite(q[idx], label);
     }
     return q;
 }
 
 /**
- * Purpose:    Checks both finger positions before they are used.
+ * Purpose:    Checks both finger positions before they enter tracking or force control.
  * Input:      fingers (2,) double m, left then right.
  *             name string_view, label used in the error.
  * Output:     (2,) double m, same values.
@@ -100,8 +121,13 @@ inline JointAngles require_joint_angles(const JointAngles& q, std::string_view n
  */
 inline FingerPair require_finger_pair(const FingerPair& fingers, std::string_view name) {
     // CONTRACT
-    require_finite(fingers[0], std::string(name) + "[0]");
-    require_finite(fingers[1], std::string(name) + "[1]");
+    for (std::size_t idx = 0; idx < fingers.size(); ++idx) {
+        std::string label(name);
+        label.push_back('[');
+        label.append(std::to_string(idx));
+        label.push_back(']');
+        require_finite(fingers[idx], label);
+    }
     return fingers;
 }
 
@@ -118,11 +144,11 @@ enum class ProbeStatus : std::uint8_t { kValid = 0, kNotFound = 1, kOccluded = 2
 
 /** Soft or stiff block. kUnknown means not decided yet. */
 // TYPED
-enum class StiffnessClass : std::uint8_t { kSoft = 0, kStiff = 1, kUnknown = 255 };
+enum class StiffnessClass : std::uint8_t { kSoft = 0, kStiff = 1, kUnknown = kUnknownClassCode };
 
 /** Light or heavy block. kUnknown means not decided yet. */
 // TYPED
-enum class MassClass : std::uint8_t { kLight = 0, kHeavy = 1, kUnknown = 255 };
+enum class MassClass : std::uint8_t { kLight = 0, kHeavy = 1, kUnknown = kUnknownClassCode };
 
 /** The property a prompt asks the robot to sort by. */
 // TYPED
@@ -130,7 +156,7 @@ enum class SortingAxis : std::uint8_t { kStiffness = 0, kMass = 1 };
 
 /** Target bin: blue sits at +Y, red at -Y. kUnknown means not decided yet. */
 // TYPED
-enum class BinId : std::uint8_t { kBlue = 0, kRed = 1, kUnknown = 255 };
+enum class BinId : std::uint8_t { kBlue = 0, kRed = 1, kUnknown = kUnknownClassCode };
 
 /**
  * Purpose:    Picks the bin for blocks outside the prompt's special class.
@@ -139,7 +165,7 @@ enum class BinId : std::uint8_t { kBlue = 0, kRed = 1, kUnknown = 255 };
  * Complexity: O(1) time, O(1) memory.
  * Hazards:    ContractViolationError on kUnknown.
  */
-inline BinId opposite_bin(BinId bin) {
+[[nodiscard]] inline BinId opposite_bin(BinId bin) {
     // CONTRACT
     invariant(bin == BinId::kBlue || bin == BinId::kRed, "Cannot invert BinId::kUnknown");
     return (bin == BinId::kBlue) ? BinId::kRed : BinId::kBlue;
@@ -187,4 +213,5 @@ enum class EpisodePhase : std::uint8_t {
     kDone = 8,
     kFailed = 9
 };
+
 }  // namespace vh_control::core

@@ -26,6 +26,3 @@ markers = ["gpu: needs the GTX 1650"] # :ST:
 [tool.ruff.lint.per-file-ignores] # :SP:
 # older findings that need a code change; delete an entry once its file is fixed
 ".devcontainer/verify_env.py" = ["PLR2004", "SIM108"] # :SP:
-"src/vh_vla/vh_vla/core/contracts.py" = ["E501", "PLR2004", "UP035"] # :SP:
-# contracts.py can only be imported after sys.path is extended
-"src/vh_interfaces/test/test_interfaces.py" = ["E402"] # :SP:

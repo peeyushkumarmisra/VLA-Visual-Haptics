@@ -1,0 +1,236 @@
+# params.yaml: every numeric value and prompt rule, split into tunable and fixed per module.
+
+# --- Shared physics, forces, dataset splits and prompts ---
+shared_contracts:
+    ros__parameters:
+        tunable: # safe to change; checked against the fixed Coulomb and stiffness margins
+            open_force: -1.0 # N, negative opens the fingers
+            contact_force: 0.3 # N, light touch before latching W0
+            probe_force: 2.0 # N, pinch probe and micro-lift
+            soft_probe_max_force: 2.05 # N, covers 256-bin quantization of probe_force
+            soft_carry_force: 3.0 # N, Rule A ceiling on soft light blocks
+            regrasp_force: 4.5 # N, squeeze after a slip
+            heavy_carry_force: 6.0 # N, heavy or stiff blocks
+            max_squeeze_force: 7.0 # N, hard safety-shield ceiling
+        fixed: # do not touch: physical world, URDF/SDF hardware limits and experimental design
+            gravity: 9.81 # m/s^2
+            plate_mass: 0.02 # kg, matches mystery_block.sdf.xacro
+            friction_mu: 0.8 # Coulomb mu, matches SDF surface
+            contact_faces: 2 # left and right gripper pads
+            arm_dof: 4 # joints 1 to 4
+            finger_dof: 2 # left and right prismatic fingers
+            spatial_xy_dim: 2
+            spatial_xyz_dim: 3
+            finger_limits: [-0.011, 0.020] # m, matches URDF joint limits
+            light_hold_margin: 0.85 # light block weight must stay below 85% of probe hold
+            heavy_slip_margin: 1.15 # heavy block weight must exceed 115% of probe hold
+            regrasp_hold_margin: 1.25 # regrasp hold must exceed 125% of heaviest block weight
+            stiffness_separation: 2.0 # minimum ratio min_stiff_k / max_soft_k
+            # stiffness intervals in N/m, stored as flat [low_0, high_0, low_1, high_1, ...]
+            train_soft: [300.0, 400.0, 500.0, 650.0]
+            train_stiff: [2000.0, 3000.0, 4000.0, 5000.0]
+            eval_soft: [400.0, 500.0]
+            eval_stiff: [3000.0, 4000.0]
+            # total block mass intervals in kg, stored as flat [low_0, high_0, ...]
+            train_light_mass: [0.06, 0.12, 0.18, 0.24]
+            train_heavy_mass: [0.40, 0.45, 0.50, 0.55]
+            eval_light_mass: [0.12, 0.18]
+            eval_heavy_mass: [0.45, 0.50]
+            prompts:
+                P_STIFF_0:
+                    axis: "STIFFNESS"
+                    special_class: "SOFT"
+                    special_bin: "BLUE"
+                    text: "sort by stiffness - put soft blocks in the blue bin"
+                P_STIFF_1:
+                    axis: "STIFFNESS"
+                    special_class: "SOFT"
+                    special_bin: "RED"
+                    text: "sort by stiffness - put soft blocks in the red bin"
+                P_MASS_0:
+                    axis: "MASS"
+                    special_class: "LIGHT"
+                    special_bin: "BLUE"
+                    text: "sort by weight - put light blocks in the blue bin"
+                P_MASS_1:
+                    axis: "MASS"
+                    special_class: "LIGHT"
+                    special_bin: "RED"
+                    text: "sort by weight - put light blocks in the red bin"
+
+# --- Gripper centering controller (1 kHz ros2_control plugin) ---
+gripper_centering_controller:
+    ros__parameters:
+        tunable: # safe to change
+            centering_stiffness: 400.0 # N/m, virtual spring keeping fingers symmetric
+            centering_damping: 10.0 # N*s/m
+            cmd_timeout: 0.25 # s without a force command before opening
+        fixed: # do not touch: actuator effort ceiling
+            max_finger_effort: 10.0 # N per finger
+
+# --- Simplex executor, URDF kinematics, safety shield and expert FSM (50 Hz) ---
+simplex_executor_node:
+    ros__parameters:
+        tunable: # safe to change
+            control_rate: 50.0 # Hz
+            policy_rate: 5.0 # Hz
+            windup_guard: 0.50 # rad max lead of command over measured joints
+            soft_eps_threshold: 0.06 # visual strain separating stiff and soft at probe_force
+            slip_threshold: 6.0 # px downward block shift during micro-lift
+            min_grip_eps: -0.05 # strain below which grip counts as lost
+            soft_cooldown_ticks: 4 # 50 Hz ticks for camera lag after high force
+            metrics_max_age: 0.10 # s before joint state counts as stale
+            max_frame_age: 0.25 # s before camera observation counts as stale
+            finger_still: 0.0002 # m per tick considered stationary
+            arm_still: 0.002 # rad per tick considered stationary
+            finger_still_ticks: 3 # consecutive still ticks required to latch W0
+            pre_latch_timeout: 2.0 # s waiting for W0 before failing
+            ik_damping_lambda: 0.03
+            ik_max_step: 0.30 # rad per IK iteration
+            ik_pos_tol: 0.00001 # m
+            ik_rot_tol: 0.0001 # rad
+            ik_max_iters: 80
+            ik_pos_weight: 1.0
+            ik_rot_weight: 0.5
+            motion_time_scale: 1.0
+            expert_joint_tol: 0.06 # rad
+            min_eps_samples: 5
+            home_duration: 1.0 # s
+            pregrasp_duration: 1.2 # s
+            grasp_duration: 1.0 # s
+            regrasp_descend_duration: 0.8 # s
+            micro_lift_duration: 0.9 # s
+            carry_raise_duration: 1.0 # s
+            swing_to_bin_duration: 2.5 # s
+            lower_into_bin_duration: 1.0 # s
+            rise_step_duration: 0.22 # s
+            retreat_duration: 1.3 # s
+            fail_home_duration: 2.0 # s
+            settle_probe_wait: 0.35 # s
+            open_wait: 0.25 # s
+            lift_hold_wait: 0.35 # s
+            carry_settle_wait: 0.25 # s
+            release_wait: 0.45 # s
+            latch_min_dwell: 0.16 # s
+            stiffness_min_window: 0.24 # s
+            arm_relax_extra_wait: 0.25 # s
+            arm_timeout_scale: 2.0
+            arm_timeout_offset: 3.0 # s
+            grip_step_timeout: 1.0 # s
+            wait_timeout_offset: 1.5 # s
+            probe_timeout_base: 2.0 # s
+            max_policy_step: 0.25 # rad
+            max_policy_steps: 200
+            policy_home_time: 1.2 # s
+            policy_done_tol: 0.22 # rad
+        fixed: # do not touch: tabletop floor barrier and arena coordinates
+            workspace_floor_z: 0.024 # m, lowest allowed fingertip height
+            floor_near_table_margin: 0.015 # m above floor where base yaw also freezes
+            carry_z: 0.055 # m, above this the block counts as carried
+            carry_yaw: 0.15 # rad, base turned toward a bin
+            pose_home: [0.0, -1.0, 0.3, 0.7] # rad, joints 1 to 4
+            finger_stop_margin: 0.001 # m kept clear of mechanical stops
+            closed_stop_grip_lost_margin: 0.0005 # m from inner stop meaning empty grasp
+            min_reference_width: 1.0 # px minimum valid W0
+            max_regrasps: 1
+            max_fsm_transitions_per_tick: 16
+            retreat_rise_steps: 5
+            grasp_pitch: 0.10 # rad, tool nose down
+            pedestal_xy: [0.20, 0.00] # m
+            blue_bin_xy: [0.12, 0.20] # m
+            red_bin_xy: [0.12, -0.20] # m
+            pregrasp_z: 0.090 # m
+            grasp_z: 0.035 # m
+            lift_z: 0.050 # m
+            carry_waypoint_z: 0.110 # m
+            retreat_high_z: 0.170 # m
+            place_high_z: 0.100 # m
+            place_low_z: 0.060 # m
+            retreat_rise_z: [0.080, 0.100, 0.120, 0.140, 0.170] # m
+
+# --- Dual-camera stitcher and stateless HSV probe geometry (30 Hz) ---
+dual_cam_perception_node:
+    ros__parameters:
+        tunable: # safe to change
+            sync_slop: 0.010 # s max gap between cam_side and cam_top stamps
+            sync_queue_size: 10
+            qos_depth: 10
+            error_throttle_ms: 2000
+            border_margin: 2 # px from image border before marking FOV_CLIPPED
+            min_marker_area: 20.0 # px^2
+            min_block_area: 200.0 # px^2
+            min_marker_area_ratio: 0.60 # fraction of latched marker area
+            marker_hsv_lower: [45.0, 120.0, 40.0] # OpenCV 8-bit H, S, V for green pads
+            marker_hsv_upper: [75.0, 255.0, 255.0]
+            block_hsv_lower: [125.0, 80.0, 40.0] # OpenCV 8-bit H, S, V for purple block
+            block_hsv_upper: [155.0, 255.0, 255.0]
+        fixed: # do not touch: 224x224 VLA canvas contract
+            tile_width: 224 # px
+            tile_height: 112 # px, two stacked tiles form 224x224
+            min_border_margin: 1 # px
+            hsv_channels: 3
+
+# --- Gazebo arena supervisor, dataset audit and ONNX policy client ---
+arena_supervisor:
+    ros__parameters:
+        tunable: # safe to change
+            episode_timeout: 120.0 # s
+            service_wait_timeout: 20.0 # s
+            call_timeout: 10.0 # s
+            spin_step: 0.04 # s
+            post_remove_settle: 0.35 # s
+            post_spawn_settle: 0.25 # s
+            post_episode_settle: 0.30 # s
+            min_rtf_threshold: 0.20
+            low_rtf_max_duration: 45.0 # s
+            action_deadband_ratio: 0.60 # fraction of bin width zeroed around 0 rad
+            min_tokenizer_bound: 0.05 # rad minimum symmetric joint delta range
+            action_limit_margin: 1.15 # headroom factor on observed peak deltas
+        fixed: # do not touch: sorting_arena.sdf coordinates and critical damping
+            spawn_xyz: [0.20, 0.00, 0.026] # m
+            bin_half_extent: 0.065 # m
+            entity_fall_z_min: -0.05 # m below table trips watchdog
+            block_damping_ratio: 1.0 # critical damping c = 2 * ratio * sqrt(k * plate_mass)
+
+# --- RT-1 Lite VLA model, action tokenizer and 4 GB GTX 1650 training ---
+vla_ml:
+    ros__parameters:
+        tunable: # safe to change
+            tokens_per_frame: 8
+            token_dim: 256
+            token_learner_hidden: 64
+            transformer_depth: 4
+            transformer_heads: 4
+            dropout: 0.10
+            batch_size: 16
+            epochs: 30
+            backbone_lr: 0.00003
+            head_lr: 0.0003
+            weight_decay: 0.01
+            grad_clip_norm: 1.0
+            warmup_ratio: 0.10
+            val_split_ratio: 0.20
+            lambda_route: 0.40
+            lambda_grip: 0.50
+            precise_bn_batches: 32
+            brightness_jitter: 12.0 # uint8 RGB jitter amplitude
+            contrast_jitter: 0.08
+            state_noise_std: [0.004, 0.004, 0.004, 0.004, 0.0002, 0.0002, 0.04]
+        fixed: # do not touch: tensor shapes, pretrained backbone and ONNX contract
+            num_frames: 6
+            num_bins: 256
+            min_num_bins: 16
+            action_dim: 5
+            state_dim: 7
+            embed_dim: 384
+            route_classes: 2
+            image_size: 224
+            image_channels: 3
+            backbone_channels: 576
+            mlp_ratio: 4
+            causal_mask_fill: -10000.0
+            onnx_opset: 17
+            onnx_atol: 0.0005
+            imagenet_mean_rgb: [123.675, 116.28, 103.53]
+            imagenet_std_rgb: [58.395, 57.12, 57.375]
+            state_scale: [3.14, 1.50, 1.50, 2.00, 0.02, 0.02, 7.00]

@@ -1,6 +1,6 @@
 """
 test_contracts.py
-What:  Checks that a good config loads and that every broken one fails at startup.
+What:  Checks that params.yaml loads with tunable and fixed splits and broken configs fail.
 Core:  none
 Shell: TestStep1Contracts
 """
@@ -17,114 +17,128 @@ from vh_vla.core.contracts import (
     PromptId,
     StiffnessClass,
     SystemConfig,
+    parse_strict_yaml,
     require_finite,
 )
 
-PKG_ROOT = Path(__file__).resolve().parents[1]
-SPEC_PATH = PKG_ROOT / "config" / "system_spec.toml"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PARAMS_PATH = REPO_ROOT / "params.yaml"
 
 
 class TestStep1Contracts(unittest.TestCase):
-    def test_valid_spec_loads_and_routes_prompts(self) -> None:
+    def test_valid_params_loads_tunable_and_fixed_and_routes_prompts(self) -> None:
         """
-        Purpose:    Proves the real system_spec.toml loads and prompts pick the right bin.
-                    P_STIFF_0: soft to blue, stiff to red. P_MASS_1: light to red, heavy to blue.
+        Purpose:    Proves root params.yaml loads every tunable and fixed section and routes all
+                    prompts consistently.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = file size.
-        Hazards:    Fails when max_squeeze_force is changed in system_spec.toml on purpose.
+        Hazards:    Fails if params.yaml is moved away from the repository root.
         """
-        cfg = SystemConfig.from_toml(SPEC_PATH)
-        self.assertEqual(cfg.max_squeeze_force, 7.0)
+        raw = parse_strict_yaml(PARAMS_PATH.read_text(encoding="utf-8"))
+        cfg = SystemConfig.from_yaml(PARAMS_PATH)
+        expected_max_force = raw["shared_contracts"]["ros__parameters"]["tunable"][
+            "max_squeeze_force"
+        ]
+        self.assertEqual(cfg.max_squeeze_force, expected_max_force)
+        self.assertGreater(cfg.max_finger_effort, cfg.probe_force)
+        self.assertEqual(len(cfg.pose_home), cfg.arm_dof)
 
-        rule = cfg.prompts[PromptId.P_STIFF_0]
-        self.assertEqual(rule.target_bin_for(StiffnessClass.SOFT, MassClass.HEAVY), BinId.BLUE)
-        self.assertEqual(rule.target_bin_for(StiffnessClass.STIFF, MassClass.LIGHT), BinId.RED)
+        rule_stiff = cfg.prompts[PromptId.P_STIFF_0]
+        self.assertEqual(
+            rule_stiff.target_bin_for(StiffnessClass.SOFT, MassClass.HEAVY), BinId.BLUE
+        )
+        self.assertEqual(
+            rule_stiff.target_bin_for(StiffnessClass.STIFF, MassClass.LIGHT), BinId.RED
+        )
 
-        rule = cfg.prompts[PromptId.P_MASS_1]
-        self.assertEqual(rule.target_bin_for(StiffnessClass.SOFT, MassClass.LIGHT), BinId.RED)
-        self.assertEqual(rule.target_bin_for(StiffnessClass.SOFT, MassClass.HEAVY), BinId.BLUE)
+        rule_mass = cfg.prompts[PromptId.P_MASS_1]
+        self.assertEqual(rule_mass.target_bin_for(StiffnessClass.SOFT, MassClass.LIGHT), BinId.RED)
+        self.assertEqual(
+            rule_mass.target_bin_for(StiffnessClass.SOFT, MassClass.HEAVY), BinId.BLUE
+        )
 
     def test_config_is_strictly_immutable(self) -> None:
         """
-        Purpose:    Proves no module can overwrite a shared threshold by accident.
+        Purpose:    Proves no module can overwrite a shared tunable or fixed value at runtime.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = file size.
         Hazards:    None.
         """
-        cfg = SystemConfig.from_toml(SPEC_PATH)
+        cfg = SystemConfig.from_yaml(PARAMS_PATH)
         with self.assertRaises(FrozenInstanceError):
-            cfg.probe_force = 5.0  # type: ignore[misc]
+            cfg.probe_force = cfg.heavy_carry_force
 
     def test_missing_key_fails_loudly_no_hidden_defaults(self) -> None:
         """
-        Purpose:    Proves a deleted key stops startup instead of falling back to a default.
+        Purpose:    Proves deleting a tunable or fixed key stops startup instead of using defaults.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = file size.
-        Hazards:    Writes a temporary file and deletes it. The key must start its own line in
-                    system_spec.toml.
+        Hazards:    Writes a temporary file and deletes it in finally.
         """
-        text = SPEC_PATH.read_text(encoding="utf-8")
-        broken = "\n".join(
-            line for line in text.splitlines() if not line.startswith("max_squeeze_force")
-        )
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as tmp:
+        text = PARAMS_PATH.read_text(encoding="utf-8")
+        broken = "\n".join(line for line in text.splitlines() if "max_squeeze_force:" not in line)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tmp:
             tmp.write(broken)
             tmp_path = Path(tmp.name)
         try:
-            with self.assertRaisesRegex(ContractViolationError, "forces.max_squeeze_force"):
-                SystemConfig.from_toml(tmp_path)
+            with self.assertRaisesRegex(
+                ContractViolationError, "shared_contracts.tunable.max_squeeze_force"
+            ):
+                SystemConfig.from_yaml(tmp_path)
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def test_wrong_type_is_rejected(self) -> None:
+    def test_wrong_type_and_duplicate_keys_are_rejected(self) -> None:
         """
-        Purpose:    Proves 2.7 px is rejected instead of being cut down to 2.
+        Purpose:    Proves a float for an integer key and a duplicated YAML key are both rejected.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = file size.
-        Hazards:    Searches for the exact text "border_margin = 2" in system_spec.toml. Writes a
-                    temporary file and deletes it.
+        Hazards:    Expects `border_margin: 2` to appear in params.yaml.
         """
-        text = SPEC_PATH.read_text(encoding="utf-8")
-        broken = text.replace("border_margin = 2", "border_margin = 2.7")
-        self.assertNotEqual(text, broken)
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as tmp:
-            tmp.write(broken)
-            tmp_path = Path(tmp.name)
-        try:
-            with self.assertRaisesRegex(ContractViolationError, "must be an integer"):
-                SystemConfig.from_toml(tmp_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        text = PARAMS_PATH.read_text(encoding="utf-8")
+        broken_type = text.replace("border_margin: 2", "border_margin: 2.7")
+        self.assertNotEqual(text, broken_type)
+        with self.assertRaisesRegex(ContractViolationError, "must be an integer"):
+            SystemConfig.from_yaml_text(broken_type)
+
+        duplicate_block = text + "\nvla_ml:\n    ros__parameters:\n"
+        with self.assertRaisesRegex(ContractViolationError, "Duplicate YAML key"):
+            SystemConfig.from_yaml_text(duplicate_block)
 
     def test_coulomb_physics_violation_is_rejected(self) -> None:
         """
-        Purpose:    Proves a probe force of 2.6 N is refused: the lightest heavy block (0.40 kg)
-                    would no longer slip, so light and heavy could not be told apart.
+        Purpose:    Proves tuning probe_force too high is refused when heavy blocks stop slipping.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = file size.
         Hazards:    None.
         """
-        cfg = SystemConfig.from_toml(SPEC_PATH)
+        cfg = SystemConfig.from_yaml(PARAMS_PATH)
+        too_high_probe = (cfg.probe_force + cfg.soft_carry_force) / float(cfg.contact_faces)
         with self.assertRaisesRegex(ContractViolationError, "will fail to slip"):
-            replace(cfg, probe_force=2.6, soft_probe_max_force=2.65)
+            replace(cfg, probe_force=too_high_probe, soft_probe_max_force=too_high_probe)
 
-    def test_nan_and_inf_are_rejected_at_boundary(self) -> None:
+    def test_nan_inf_and_unknown_classes_are_rejected_at_boundary(self) -> None:
         """
-        Purpose:    Proves NaN and Inf are stopped before they reach any calculation.
+        Purpose:    Proves NaN, Inf and UNKNOWN routing classes fail immediately at the boundary.
         Input:      None.
         Output:     None.
-        Complexity: O(1) time, O(1) memory.
+        Complexity: O(n) time, O(n) memory, n = file size.
         Hazards:    None.
         """
         with self.assertRaises(ContractViolationError):
             require_finite(float("nan"), "joint_pos")
         with self.assertRaises(ContractViolationError):
             require_finite(float("inf"), "grip_force")
+        with self.assertRaises(ContractViolationError):
+            BinId.UNKNOWN.opposite()
+        cfg = SystemConfig.from_yaml(PARAMS_PATH)
+        with self.assertRaises(ContractViolationError):
+            cfg.prompts[PromptId.P_STIFF_0].target_bin_for(StiffnessClass.UNKNOWN, MassClass.LIGHT)
 
 
 if __name__ == "__main__":

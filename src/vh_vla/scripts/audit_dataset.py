@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""
+audit_dataset.py
+What:  Post-collection dataset quality gate verifying atomic completion, PNG/step count parity,
+       finite action targets, Rule-A soft-overgrip compliance and computing 256-bin action bounds.
+Core:  audit_split
+Shell: main (CLI argument parsing, params.yaml loading, JSON report write)
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+from pathlib import Path
+
+import numpy as np
+from vh_vla.core.contracts import SystemConfig, invariant
+
+JOINT_NAMES = ("dq1_rad", "dq2_rad", "dq3_rad", "dq4_rad")
+RULE_A_TOLERANCE_N = 1.0e-6
+ACTION_BOUND_PERCENTILE = 99.9
+LIMIT_ROUND_DIGITS = 5
+JSON_INDENT = 2
+
+
+def _default_params_yaml() -> Path:
+    """
+    Purpose:    Resolves the default params.yaml path from repository root or installed vh_vla.
+    Input:      None.
+    Output:     Path to params.yaml.
+    Complexity: O(1) time, O(1) memory.
+    Hazards:    Returns the repo-root fallback even before install so CLI errors remain clear.
+    """
+    repo_root = Path(__file__).resolve().parents[3] / "params.yaml"
+    if repo_root.is_file():
+        return repo_root
+    return Path(__file__).resolve().parents[1] / "config" / "params.yaml"
+
+
+def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
+    """
+    Purpose:    Audits all recorded episodes inside split_dir for crash remnants, finite targets
+                and Rule-A compliance, optionally writing symmetric tokenizer bounds.
+    Input:      split_dir Path, cfg SystemConfig from params.yaml, write_limits bool.
+    Output:     None (prints summary and optionally writes split_dir/action_limits.json).
+    Complexity: O(E * T) in episodes E and per-episode steps T.
+    Hazards:    ContractViolationError on crash folders, missing episodes, NaN or Rule-A violation.
+    """
+    # NEGATIVE SPACE
+    tmp_dirs = list(split_dir.glob(".tmp_episode_*"))
+    invariant(not tmp_dirs, f"Found uncleaned crash folders in {split_dir}: {tmp_dirs}")
+
+    ep_dirs = sorted(split_dir.glob("episode_*"))
+    invariant(len(ep_dirs) > 0, f"No episode_* folders found in {split_dir}")
+
+    arm_dof = cfg.arm_dof
+    usable_dq: list[np.ndarray] = []
+    cell_counts: dict[tuple[str, str, str], int] = collections.Counter()
+    usable_count = 0
+
+    for ep_dir in ep_dirs:
+        meta = json.loads((ep_dir / "meta.json").read_text(encoding="utf-8"))
+        res = json.loads((ep_dir / "result.json").read_text(encoding="utf-8"))
+        steps = np.load(ep_dir / "steps.npz")
+        frames = list((ep_dir / "frames").glob("*.png"))
+        invariant(
+            len(frames) == int(meta["num_steps"]),
+            f"{ep_dir.name}: PNG count {len(frames)} != num_steps {meta['num_steps']}",
+        )
+        if not res["success"] or meta["flags"]:
+            continue
+
+        info = meta["episode"]
+        valid = steps["action_valid"].astype(bool)
+        act = steps["action"][valid]
+        invariant(bool(np.all(np.isfinite(act))), f"{ep_dir.name}: non-finite action target")
+
+        # CONTRACT
+        if info["stiffness_class"] == "soft" and info["mass_class"] == "light":
+            max_f = float(np.max(act[:, arm_dof])) if len(act) else 0.0
+            invariant(
+                max_f <= cfg.soft_carry_force + RULE_A_TOLERANCE_N,
+                f"{ep_dir.name}: soft+light expert violated Rule A ({max_f:.2f} N)",
+            )
+
+        usable_dq.append(act[:, :arm_dof])
+        cell_counts[(info["prompt_name"], info["stiffness_class"], info["mass_class"])] += 1
+        usable_count += 1
+
+    invariant(usable_count > 0, f"Zero usable episodes passed audit in {split_dir}")
+    all_dq = np.concatenate(usable_dq, axis=0)
+
+    print(f"Audit PASSED on {split_dir}: {usable_count}/{len(ep_dirs)} usable episodes")
+    print(f"  Balanced cells covered: {len(cell_counts)} | Total 5 Hz transitions: {len(all_dq)}")
+
+    if write_limits:
+        limits: dict[str, dict[str, float]] = {}
+        for idx, name in enumerate(JOINT_NAMES):
+            pct_bound = float(np.percentile(np.abs(all_dq[:, idx]), ACTION_BOUND_PERCENTILE))
+            bound = max(
+                pct_bound * cfg.supervisor.action_limit_margin, cfg.supervisor.min_tokenizer_bound
+            )
+            limits[name] = {
+                "min": round(-bound, LIMIT_ROUND_DIGITS),
+                "max": round(bound, LIMIT_ROUND_DIGITS),
+            }
+        limits["grip_force_n"] = {
+            "min": float(cfg.open_force),
+            "max": float(cfg.max_squeeze_force),
+        }
+        out_path = split_dir / "action_limits.json"
+        out_path.write_text(json.dumps(limits, indent=JSON_INDENT), encoding="utf-8")
+        print(f"  Wrote 256-bin tokenizer bounds -> {out_path}")
+
+
+def main() -> None:
+    """
+    Purpose:    CLI entry point loading params.yaml and running audit_split on --split-dir.
+    Input:      None (reads sys.argv).
+    Output:     None.
+    Complexity: O(E * T) in episodes and steps.
+    Hazards:    ContractViolationError on failed audit or invalid params.yaml.
+    """
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--split-dir", required=True)
+    parser.add_argument("--params", default=str(_default_params_yaml()))
+    parser.add_argument("--write-limits", action="store_true")
+    args = parser.parse_args()
+    cfg = SystemConfig.from_yaml(Path(args.params))
+    audit_split(Path(args.split_dir), cfg, args.write_limits)
+
+
+if __name__ == "__main__":
+    main()

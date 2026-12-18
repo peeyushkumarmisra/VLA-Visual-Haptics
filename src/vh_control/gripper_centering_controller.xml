@@ -1,0 +1,10 @@
+<!-- gripper_centering_controller.xml: pluginlib manifest for 1 kHz GripperCenteringController. -->
+<library path="vh_gripper_centering_controller">
+    <class name="vh_control/GripperCenteringController"
+        type="vh_control::controllers::GripperCenteringController"
+        base_class_type="controller_interface::ControllerInterface">
+        <description>
+            1 kHz two-finger effort controller with squeeze conservation and fail-safe watchdog.
+        </description>
+    </class>
+</library>

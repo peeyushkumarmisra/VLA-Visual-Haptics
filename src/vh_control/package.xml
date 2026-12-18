@@ -1,12 +1,15 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd"
     schematypens="http://www.w3.org/2001/XMLSchema"?>
-<!-- package.xml: ROS 2 dependencies of vh_control, the C++ control library. -->
+<!-- package.xml: ROS 2 dependencies of vh_control, the C++17 control library, plugin and node. -->
 <package format="3">
     <!-- Package -->
     <name>vh_control</name>
     <version>0.1.0</version>
-    <description>Modern C++17 real-time control, kinematics and Simplex safety core.</description>
+    <description>
+        Modern C++17 real-time control, kinematics, Simplex safety shield, 1 kHz gripper plugin and
+        50 Hz unified executor node.
+    </description>
     <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
     <license>MIT</license>
 
@@ -17,7 +20,16 @@
     <build_depend>eigen3_cmake_module</build_depend>
     <build_export_depend>eigen3_cmake_module</build_export_depend>
 
+    <depend>builtin_interfaces</depend>
+    <depend>controller_interface</depend>
     <depend>eigen</depend>
+    <depend>hardware_interface</depend>
+    <depend>pluginlib</depend>
+    <depend>rclcpp</depend>
+    <depend>rclcpp_lifecycle</depend>
+    <depend>sensor_msgs</depend>
+    <depend>std_msgs</depend>
+    <depend>trajectory_msgs</depend>
     <depend>urdfdom</depend>
     <depend>urdfdom_headers</depend>
     <depend>vh_interfaces</depend>

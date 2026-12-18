@@ -1,18 +1,20 @@
 """
 test_description.py
-What:  Expands the real xacro files and checks frames, limits, damping, masses and inertias.
+What:  Expands the real xacro files and checks frames, limits, damping, masses and inertias
+       against params.yaml.
 Core:  _req_elem, _req_text, _assert_valid_inertia
-Shell: _find_urdf_dir, _run_xacro, TestVhDescription
+Shell: _find_urdf_dir, _find_params_yaml, _run_xacro, TestVhDescription
 """
 
+import math
 import shutil
 import subprocess
-import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
+from vh_vla.core.contracts import SystemConfig
 
 
 def _find_urdf_dir() -> Path:
@@ -27,6 +29,24 @@ def _find_urdf_dir() -> Path:
     if src_urdf.is_dir():
         return src_urdf
     return Path(get_package_share_directory("vh_description")) / "urdf"
+
+
+def _find_params_yaml(urdf_dir: Path) -> Path:
+    """
+    Purpose:    Locates root params.yaml from the workspace or installed vh_vla share folder.
+    Input:      urdf_dir Path, resolved urdf directory of vh_description.
+    Output:     Path, existing params.yaml file.
+    Complexity: O(1) time, O(1) memory.
+    Hazards:    AssertionError when params.yaml cannot be found in source or install share.
+    """
+    repo_params = urdf_dir.parents[2] / "params.yaml"
+    if repo_params.is_file():
+        return repo_params
+    installed_params = Path(get_package_share_directory("vh_vla")) / "config" / "params.yaml"
+    # CONTRACT
+    if not installed_params.is_file():
+        raise AssertionError(f"Missing params.yaml at {repo_params} and {installed_params}")
+    return installed_params
 
 
 def _req_elem(parent: ET.Element, path: str) -> ET.Element:
@@ -68,7 +88,7 @@ def _run_xacro(xacro_file: Path, **kwargs: str) -> str:
                 kwargs str, xacro arguments passed as name:=value.
     Output:     str, the expanded XML.
     Complexity: O(n) time, O(n) memory, n = size of the expanded XML.
-    Hazards:    RuntimeError when xacro isn't on PATH. AssertionError when xacro fails or
+    Hazards:    RuntimeError when xacro is not on PATH. AssertionError when xacro fails or
                 leaves a macro unexpanded.
     """
     xacro_bin = shutil.which("xacro")
@@ -88,18 +108,17 @@ def _run_xacro(xacro_file: Path, **kwargs: str) -> str:
 
 def _assert_valid_inertia(ixx: float, iyy: float, izz: float, label: str) -> None:
     """
-    Purpose:    Rejects inertias no real body can have, which make the physics engine blow up.
+    Purpose:    Rejects inertias no real 3D body can have, which make the physics engine blow up.
     Input:      ixx, iyy, izz float kg*m^2, principal moments.
                 label str, used in the error.
     Output:     None.
     Complexity: O(1) time, O(1) memory.
-    Hazards:    AssertionError on a moment <= 0 or a broken triangle inequality.
+    Hazards:    AssertionError on a moment <= 0 or a broken 3D triangle inequality.
     """
     # CONTRACT
     if not (ixx > 0.0 and iyy > 0.0 and izz > 0.0):
         raise AssertionError(f"{label}: non-positive principal inertia ({ixx}, {iyy}, {izz})")
-    eps = 1e-12
-    if not (ixx + iyy > izz - eps and ixx + izz > iyy - eps and iyy + izz > ixx - eps):
+    if not (ixx + iyy > izz and ixx + izz > iyy and iyy + izz > ixx):
         raise AssertionError(f"{label}: violates 3D triangle inequality ({ixx}, {iyy}, {izz})")
 
 
@@ -107,25 +126,26 @@ class TestVhDescription(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """
-        Purpose:    Locates both xacro files once for all tests.
+        Purpose:    Locates both xacro files and loads typed params.yaml once for all tests.
         Input:      None.
-        Output:     None, sets urdf_dir, robot_xacro and block_xacro.
-        Complexity: O(1) time, O(1) memory.
-        Hazards:    PackageNotFoundError when the urdf folder can't be found.
+        Output:     None, sets urdf_dir, robot_xacro, block_xacro and cfg.
+        Complexity: O(n) time, O(n) memory, n = size of params.yaml.
+        Hazards:    PackageNotFoundError or AssertionError when urdf/ or params.yaml is missing.
         """
         cls.urdf_dir = _find_urdf_dir()
         cls.robot_xacro = cls.urdf_dir / "open_manipulator_dual_cam.urdf.xacro"
         cls.block_xacro = cls.urdf_dir / "mystery_block.sdf.xacro"
+        cls.cfg = SystemConfig.from_yaml(_find_params_yaml(cls.urdf_dir))
 
     def test_robot_urdf_expands_and_preserves_kinematic_and_inertial_invariants(self) -> None:
         """
         Purpose:    Proves the robot model is usable: every required frame connects to world, both
-                    fingers have equal damping, finger limits match system_spec.toml, and every
-                    link with inertia is physically valid.
+                    fingers have equal damping, finger limits match params.yaml, and every link
+                    with inertia is physically valid.
         Input:      None.
         Output:     None.
         Complexity: O(n * d) time, O(n) memory, n = links, d = depth of the tree.
-        Hazards:    The limit check is skipped when system_spec.toml is missing.
+        Hazards:    Requires ROS 2 `xacro` and `open_manipulator_description` inside the container.
         """
         xml_text = _run_xacro(self.robot_xacro)
         root = ET.fromstring(xml_text)
@@ -156,16 +176,13 @@ class TestVhDescription(unittest.TestCase):
 
         d_left = float(_req_elem(joints["gripper_left_joint"], "dynamics").attrib["damping"])
         d_right = float(_req_elem(joints["gripper_right_joint"], "dynamics").attrib["damping"])
-        self.assertAlmostEqual(d_left, d_right, places=9)
+        self.assertLessEqual(abs(d_left - d_right), self.cfg.ik.pos_tol)
 
-        spec_toml = self.urdf_dir.parents[1] / "vh_vla" / "config" / "system_spec.toml"
-        if spec_toml.is_file():
-            spec = tomllib.loads(spec_toml.read_text(encoding="utf-8"))
-            exp_low, exp_high = spec["control_and_kinematics"]["finger_limits"]
-            for f_name in ("gripper_left_joint", "gripper_right_joint"):
-                lim = _req_elem(joints[f_name], "limit")
-                self.assertAlmostEqual(float(lim.attrib["lower"]), exp_low, places=6)
-                self.assertAlmostEqual(float(lim.attrib["upper"]), exp_high, places=6)
+        exp_low, exp_high = self.cfg.finger_limits
+        for f_name in ("gripper_left_joint", "gripper_right_joint"):
+            lim = _req_elem(joints[f_name], "limit")
+            self.assertLessEqual(abs(float(lim.attrib["lower"]) - exp_low), self.cfg.ik.pos_tol)
+            self.assertLessEqual(abs(float(lim.attrib["upper"]) - exp_high), self.cfg.ik.pos_tol)
 
         inertial_count = 0
         for name, l_elem in links.items():
@@ -182,7 +199,8 @@ class TestVhDescription(unittest.TestCase):
                 float(imat.attrib["izz"]),
                 f"URDF.{name}",
             )
-        self.assertGreaterEqual(inertial_count, 7)
+        min_inertial_links = self.cfg.arm_dof + self.cfg.finger_dof + self.cfg.contact_faces
+        self.assertGreaterEqual(inertial_count, min_inertial_links)
 
     def test_robot_urdf_injects_gz_ros2_control_when_controllers_yaml_given(self) -> None:
         """
@@ -190,7 +208,7 @@ class TestVhDescription(unittest.TestCase):
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = size of the expanded XML.
-        Hazards:    The YAML path is only checked as text; the file doesn't have to exist.
+        Hazards:    The YAML path is only checked as text; the file does not have to exist.
         """
         xml_text = _run_xacro(self.robot_xacro, controllers_yaml="/tmp/controllers.yaml")
         self.assertIn("GazeboSimROS2ControlPlugin", xml_text)
@@ -198,23 +216,47 @@ class TestVhDescription(unittest.TestCase):
 
     def test_mystery_block_sdf_expands_for_compliant_and_rigid_regimes(self) -> None:
         """
-        Purpose:    Proves both extremes of the block: the lightest soft one (0.06 kg, 300 N/m)
-                    gets sliding plates, the heaviest rigid one (0.55 kg) gets welded plates.
+        Purpose:    Proves both extremes from params.yaml: the lightest soft block gets sliding
+                    plates and springs, while the heaviest rigid block gets fixed plates.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = size of the expanded XML.
-        Hazards:    Masses and stiffness are copied from system_spec.toml; update both together.
+        Hazards:    Requires ROS 2 `xacro` on PATH inside the container.
         """
+        min_light_mass = self.cfg.train_light_mass[0][0]
+        min_soft_k = self.cfg.train_soft[0][0]
+        crit_damping = (
+            float(self.cfg.contact_faces)
+            * self.cfg.supervisor.block_damping_ratio
+            * math.sqrt(min_soft_k * self.cfg.plate_mass)
+        )
+        max_heavy_mass = self.cfg.train_heavy_mass[-1][1]
+
         soft_xml = _run_xacro(
-            self.block_xacro, name="block_soft", mass="0.06", k="300.0", c="2.45", rigid="false"
+            self.block_xacro,
+            name="block_soft",
+            mass=str(min_light_mass),
+            k=str(min_soft_k),
+            c=str(crit_damping),
+            mu=str(self.cfg.friction_mu),
+            plate_mass=str(self.cfg.plate_mass),
+            rigid="false",
         )
         soft_root = ET.fromstring(soft_xml)
         joints_soft = {j.attrib["name"]: j.attrib["type"] for j in soft_root.findall(".//joint")}
         self.assertEqual(joints_soft["plate_pos_y_joint"], "prismatic")
         self.assertEqual(joints_soft["plate_neg_y_joint"], "prismatic")
-        self.assertEqual(len(soft_root.findall(".//plugin")), 3)
+        expected_soft_plugins = 1 + self.cfg.contact_faces
+        self.assertEqual(len(soft_root.findall(".//plugin")), expected_soft_plugins)
 
-        rigid_xml = _run_xacro(self.block_xacro, name="block_rigid", mass="0.55", rigid="true")
+        rigid_xml = _run_xacro(
+            self.block_xacro,
+            name="block_rigid",
+            mass=str(max_heavy_mass),
+            mu=str(self.cfg.friction_mu),
+            plate_mass=str(self.cfg.plate_mass),
+            rigid="true",
+        )
         rigid_root = ET.fromstring(rigid_xml)
         joints_rigid = {j.attrib["name"]: j.attrib["type"] for j in rigid_root.findall(".//joint")}
         self.assertEqual(joints_rigid["plate_pos_y_joint"], "fixed")

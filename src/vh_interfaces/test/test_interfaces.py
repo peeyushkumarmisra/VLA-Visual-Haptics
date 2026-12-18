@@ -1,41 +1,68 @@
 """
 test_interfaces.py
-What:  Checks that message constants match contracts.py and that array sizes are enforced.
-       Adds src/vh_vla to sys.path, so contracts.py is found without installing vh_vla.
-Core:  TestVhInterfaces
-Shell: none
+What:  Checks that ROS 2 message and service constants match contracts.py and that fixed-size
+       array dimensions match params.yaml.
+Core:  none
+Shell: _find_params_yaml, TestVhInterfaces
 """
 
-import sys
 import unittest
 from pathlib import Path
 
-from vh_interfaces.msg import DesiredAction, ExecutorStatus, ProbeObservation
-from vh_interfaces.srv import StartEpisode
-
-WS_SRC = Path(__file__).resolve().parents[2]
-VH_VLA_SRC = WS_SRC / "vh_vla"
-if (VH_VLA_SRC / "vh_vla" / "core" / "contracts.py").is_file():
-    sys.path.insert(0, str(VH_VLA_SRC))
-
+from ament_index_python.packages import get_package_share_directory
 from vh_vla.core.contracts import (
     BinId,
+    EpisodePhase,
+    ExecutionMode,
     MassClass,
     ProbeStatus,
     PromptId,
     ShieldRule,
     StiffnessClass,
+    SystemConfig,
 )
+
+from vh_interfaces.msg import DesiredAction, ExecutorStatus, ProbeObservation
+from vh_interfaces.srv import StartEpisode
+
+
+def _find_params_yaml() -> Path:
+    """
+    Purpose:    Locates root params.yaml from the workspace or installed vh_vla share folder.
+    Input:      None.
+    Output:     Path, existing params.yaml file.
+    Complexity: O(1) time, O(1) memory.
+    Hazards:    AssertionError when params.yaml cannot be found in source or install share.
+    """
+    repo_params = Path(__file__).resolve().parents[3] / "params.yaml"
+    if repo_params.is_file():
+        return repo_params
+    installed_params = Path(get_package_share_directory("vh_vla")) / "config" / "params.yaml"
+    # CONTRACT
+    if not installed_params.is_file():
+        raise AssertionError(f"Missing params.yaml at {repo_params} and {installed_params}")
+    return installed_params
 
 
 class TestVhInterfaces(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        """
+        Purpose:    Loads typed params.yaml once so array dimensions come from fixed parameters.
+        Input:      None.
+        Output:     None, sets cls.cfg.
+        Complexity: O(n) time, O(n) memory, n = size of params.yaml.
+        Hazards:    AssertionError or ContractViolationError if params.yaml is missing or invalid.
+        """
+        cls.cfg = SystemConfig.from_yaml(_find_params_yaml())
+
     def test_probe_observation_constants_match_domain_enums(self) -> None:
         """
-        Purpose:    Proves ProbeObservation.msg and ProbeStatus use the same numbers.
+        Purpose:    Proves ProbeObservation.msg and ProbeStatus use the exact same wire codes.
         Input:      None.
         Output:     None.
         Complexity: O(1) time, O(1) memory.
-        Hazards:    Only listed constants are compared; add a line for every new one.
+        Hazards:    Add a comparison whenever a new ProbeStatus member is introduced.
         """
         self.assertEqual(ProbeObservation.STATUS_VALID, int(ProbeStatus.VALID))
         self.assertEqual(ProbeObservation.STATUS_NOT_FOUND, int(ProbeStatus.NOT_FOUND))
@@ -44,30 +71,48 @@ class TestVhInterfaces(unittest.TestCase):
 
     def test_executor_status_constants_match_domain_enums(self) -> None:
         """
-        Purpose:    Proves ExecutorStatus.msg matches ShieldRule and the block and bin enums.
+        Purpose:    Proves ExecutorStatus.msg matches ExecutionMode, EpisodePhase, ShieldRule and
+                    all block and bin classification enums.
         Input:      None.
         Output:     None.
         Complexity: O(1) time, O(1) memory.
-        Hazards:    Only listed constants are compared. Phase constants aren't checked here.
+        Hazards:    Add a comparison whenever a new ExecutorStatus constant is introduced.
         """
+        self.assertEqual(ExecutorStatus.MODE_EXPERT, int(ExecutionMode.EXPERT))
+        self.assertEqual(ExecutorStatus.MODE_POLICY, int(ExecutionMode.POLICY))
+
+        self.assertEqual(ExecutorStatus.PHASE_IDLE, int(EpisodePhase.IDLE))
+        self.assertEqual(ExecutorStatus.PHASE_HOMING, int(EpisodePhase.HOMING))
+        self.assertEqual(ExecutorStatus.PHASE_APPROACH, int(EpisodePhase.APPROACH))
+        self.assertEqual(ExecutorStatus.PHASE_PINCH_PROBE, int(EpisodePhase.PINCH_PROBE))
+        self.assertEqual(ExecutorStatus.PHASE_MICRO_LIFT, int(EpisodePhase.MICRO_LIFT))
+        self.assertEqual(ExecutorStatus.PHASE_CARRY_TO_BIN, int(EpisodePhase.CARRY_TO_BIN))
+        self.assertEqual(ExecutorStatus.PHASE_RELEASE, int(EpisodePhase.RELEASE))
+        self.assertEqual(ExecutorStatus.PHASE_RETREAT, int(EpisodePhase.RETREAT))
+        self.assertEqual(ExecutorStatus.PHASE_DONE, int(EpisodePhase.DONE))
+        self.assertEqual(ExecutorStatus.PHASE_FAILED, int(EpisodePhase.FAILED))
+
         self.assertEqual(ExecutorStatus.RULE_NONE, int(ShieldRule.NONE))
         self.assertEqual(ExecutorStatus.RULE_FORCE_CAP, int(ShieldRule.FORCE_CAP))
         self.assertEqual(ExecutorStatus.RULE_PRE_LATCH_CAP, int(ShieldRule.PRE_LATCH_CAP))
         self.assertEqual(ExecutorStatus.RULE_STALE_HOLD, int(ShieldRule.STALE_HOLD))
         self.assertEqual(ExecutorStatus.RULE_SLIP_FLOOR, int(ShieldRule.SLIP_FLOOR))
         self.assertEqual(ExecutorStatus.RULE_SOFT_OVERGRIP, int(ShieldRule.SOFT_OVERGRIP))
+
         self.assertEqual(ExecutorStatus.STIFFNESS_SOFT, int(StiffnessClass.SOFT))
         self.assertEqual(ExecutorStatus.STIFFNESS_STIFF, int(StiffnessClass.STIFF))
         self.assertEqual(ExecutorStatus.MASS_LIGHT, int(MassClass.LIGHT))
         self.assertEqual(ExecutorStatus.MASS_HEAVY, int(MassClass.HEAVY))
         self.assertEqual(ExecutorStatus.BIN_BLUE, int(BinId.BLUE))
         self.assertEqual(ExecutorStatus.BIN_RED, int(BinId.RED))
-        self.assertEqual(ExecutorStatus.CLASS_UNKNOWN, 255)
+        self.assertEqual(ExecutorStatus.CLASS_UNKNOWN, int(StiffnessClass.UNKNOWN))
+        self.assertEqual(ExecutorStatus.CLASS_UNKNOWN, int(MassClass.UNKNOWN))
+        self.assertEqual(ExecutorStatus.CLASS_UNKNOWN, int(BinId.UNKNOWN))
 
     def test_start_episode_service_constants_and_anti_cheating_schema(self) -> None:
         """
-        Purpose:    Proves StartEpisode.srv matches PromptId and never carries the block's hidden
-                    stiffness, mass or target bin, so the policy can't cheat.
+        Purpose:    Proves StartEpisode.srv matches PromptId and ExecutionMode and never carries
+                    the block's hidden stiffness, mass or target bin.
         Input:      None.
         Output:     None.
         Complexity: O(1) time, O(1) memory.
@@ -78,8 +123,8 @@ class TestVhInterfaces(unittest.TestCase):
         self.assertEqual(req.PROMPT_P_STIFF_1, int(PromptId.P_STIFF_1))
         self.assertEqual(req.PROMPT_P_MASS_0, int(PromptId.P_MASS_0))
         self.assertEqual(req.PROMPT_P_MASS_1, int(PromptId.P_MASS_1))
-        self.assertEqual(req.MODE_EXPERT, ExecutorStatus.MODE_EXPERT)
-        self.assertEqual(req.MODE_POLICY, ExecutorStatus.MODE_POLICY)
+        self.assertEqual(req.MODE_EXPERT, int(ExecutionMode.EXPERT))
+        self.assertEqual(req.MODE_POLICY, int(ExecutionMode.POLICY))
 
         forbidden_fields = (
             "stiffness",
@@ -92,27 +137,30 @@ class TestVhInterfaces(unittest.TestCase):
         )
         slot_names = set(req.get_fields_and_field_types().keys())
         # NEGATIVE SPACE
-        for f in forbidden_fields:
-            self.assertNotIn(f, slot_names)
+        for field_name in forbidden_fields:
+            self.assertNotIn(field_name, slot_names)
 
     def test_fixed_size_array_fields_reject_wrong_dimensions(self) -> None:
         """
-        Purpose:    Proves a wrong-length joint array fails on assignment, not later in publish().
+        Purpose:    Proves fixed-length joint and finger arrays match params.yaml DOFs and fail on
+                    wrong-length assignment instead of later during serialization.
         Input:      None.
         Output:     None.
         Complexity: O(1) time, O(1) memory.
-        Hazards:    ROS 2 Jazzy skips these checks unless check_fields=True or
+        Hazards:    ROS 2 Jazzy skips field checks unless check_fields=True or
                     ROS_PYTHON_CHECK_FIELDS=1 is set.
         """
         act = DesiredAction(check_fields=True)
-        self.assertEqual(len(act.delta_q_rad), 4)
+        self.assertEqual(len(act.delta_q_rad), self.cfg.arm_dof)
+        short_pose = list(self.cfg.pose_home[:-1])
         with self.assertRaises((AssertionError, ValueError, TypeError)):
-            act.delta_q_rad = [0.1, 0.2, 0.3]
+            act.delta_q_rad = short_pose
+
         status = ExecutorStatus(check_fields=True)
-        self.assertEqual(len(status.q_cmd_rad), 4)
-        self.assertEqual(len(status.q_measured_rad), 4)
-        self.assertEqual(len(status.finger_pos_m), 2)
-        self.assertEqual(len(status.windup_clamped), 4)
+        self.assertEqual(len(status.q_cmd_rad), self.cfg.arm_dof)
+        self.assertEqual(len(status.q_measured_rad), self.cfg.arm_dof)
+        self.assertEqual(len(status.finger_pos_m), self.cfg.finger_dof)
+        self.assertEqual(len(status.windup_clamped), self.cfg.arm_dof)
 
 
 if __name__ == "__main__":

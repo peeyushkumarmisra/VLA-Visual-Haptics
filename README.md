@@ -2,7 +2,8 @@
 
 > **Status:** 🚧 Work in progress
 
-**Goal:** A small robot arm that feels if a block is soft or heavy, then sorts it by a written instruction.
+**Goal:** A small robot arm that feels if a block is soft or heavy, then sorts it by a written
+instruction.
 
 ## Problem
 
@@ -18,24 +19,24 @@ also send unsafe commands, so it should never control the arm directly.
   RT-1 style model learns from them.
 - **Check every command:** the model runs at 5 Hz. A C++ safety shield checks its commands at 50 Hz
   before the arm moves.
-- **Write every value once:** physics and control values live in `system_spec.toml`, robot sizes in
+- **Write every value once:** tunable and fixed numeric values live in `params.yaml`, robot sizes in
   the URDF.
 
 ## Roadmap
 
 - [x] Step 0: Docker environment with ROS 2, Gazebo and CUDA
-- [x] Step 1: Shared config and Python checks
+- [x] Step 1: Shared `params.yaml` config and Python checks
 - [x] Step 2: Robot and block models
 - [x] Step 3: ROS 2 messages and service
 - [x] Step 4: C++ config loader and checks
 - [x] Step 5: C++ kinematics and floor shield
-- [ ] Step 6: Haptic tracker and force shield
-- [ ] Step 7: Scripted expert, tested on a mock robot
-- [ ] Step 8: 1 kHz gripper controller and 50 Hz executor node
-- [ ] Step 9: Camera stitching and marker detection
-- [ ] Step 10: Gazebo arena, episode supervisor and dataset recording
-- [ ] Step 11: Model, action tokens and physics loss
-- [ ] Step 12: Training on 4 GB, ONNX export and closed-loop tests
+- [x] Step 6: Haptic tracker and force shield
+- [x] Step 7: Scripted expert, tested on a mock robot
+- [x] Step 8: 1 kHz gripper controller and 50 Hz executor node
+- [x] Step 9: Camera stitching and marker detection
+- [x] Step 10: Gazebo arena, episode supervisor and dataset recording
+- [x] Step 11: Model, action tokens and physics loss
+- [x] Step 12: Training on 4 GB, ONNX export and closed-loop tests
 
 ## Tech stack
 

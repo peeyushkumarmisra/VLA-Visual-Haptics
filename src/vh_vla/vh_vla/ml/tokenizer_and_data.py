@@ -1,0 +1,508 @@
+"""
+tokenizer_and_data.py
+What:  Single preprocessing, 256-bin action tokenizer, SVD-whitened prompt embedding cache and
+       6-frame causal episode window dataset shared by training, ONNX export and 5 Hz inference.
+Core:  preprocess_frames, preprocess_state, window_indices, ActionTokenizer, load_embeddings,
+       split_by_episode, EpisodeWindowDataset
+Shell: cache_prompt_embeddings, load_usable_episodes, main
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from vh_vla.core.contracts import EpisodePhase, MlSpec, PromptId, SystemConfig, invariant
+
+ACTION_NAMES = ("dq1_rad", "dq2_rad", "dq3_rad", "dq4_rad", "grip_force_n")
+UINT8_MAX = 255.0
+HALF_BIN_OFFSET = 0.5
+JSON_INDENT = 2
+OFFLINE_EMBED_SEED = 2026
+MIN_WHITEN_PROMPTS = 2
+SVD_REL_TOL = 1.0e-6
+ROUTE_ONSET_DQ1_RAD = 0.002
+HOMING_BOUNDARY_DQ_RAD = 0.005
+ROUTE_IGNORE_LABEL = -1
+ROUTE_BLUE_LABEL = 0
+ROUTE_RED_LABEL = 1
+MIN_SPLIT_GROUP = 1
+DEFAULT_SPLIT_SEED = 0
+CHANNEL_TRANSPOSE_AXES = (0, 3, 1, 2)
+
+
+def _default_params_yaml() -> Path:
+    """
+    Purpose:    Resolves the default params.yaml path from repository root or installed vh_vla.
+    Input:      None.
+    Output:     Path to params.yaml.
+    Complexity: O(1) time, O(1) memory.
+    Hazards:    Returns the installed fallback path even before install.
+    """
+    repo_root = Path(__file__).resolve().parents[4] / "params.yaml"
+    if repo_root.is_file():
+        return repo_root
+    return Path(__file__).resolve().parents[2] / "config" / "params.yaml"
+
+
+def preprocess_frames(frames_rgb: np.ndarray, ml: MlSpec) -> np.ndarray:
+    """
+    Purpose:    Normalizes (T, H, W, 3) uint8/float RGB frames with ImageNet stats from params.yaml
+                and transposes to contiguous NCHW (T, 3, H, W) float32.
+    Input:      frames_rgb np.ndarray and ml MlSpec owning imagenet_mean_rgb and imagenet_std_rgb.
+    Output:     np.ndarray contiguous float32 array of shape (T, 3, H, W).
+    Complexity: O(T * H * W) time and memory.
+    Hazards:    ValueError if frames_rgb is not 4D with trailing RGB channel dimension.
+    """
+    mean = np.asarray(ml.imagenet_mean_rgb, dtype=np.float32) * UINT8_MAX
+    std = np.asarray(ml.imagenet_std_rgb, dtype=np.float32) * UINT8_MAX
+    norm = (np.asarray(frames_rgb, dtype=np.float32) - mean) / std
+    return np.ascontiguousarray(norm.transpose(*CHANNEL_TRANSPOSE_AXES))
+
+
+def preprocess_state(states_nd: np.ndarray, ml: MlSpec) -> np.ndarray:
+    """
+    Purpose:    Scales (T, state_dim) proprioception states into ~[-1, 1] using ml.state_scale.
+    Input:      states_nd np.ndarray of shape (T, state_dim) and ml MlSpec.
+    Output:     np.ndarray contiguous float32 array of shape (T, state_dim).
+    Complexity: O(T * state_dim) time and memory.
+    Hazards:    ValueError if trailing dimension does not match len(ml.state_scale).
+    """
+    scale = np.asarray(ml.state_scale, dtype=np.float32)
+    return np.ascontiguousarray(np.asarray(states_nd, dtype=np.float32) / scale)
+
+
+def window_indices(step_idx: int, num_frames: int) -> list[int]:
+    """
+    Purpose:    Builds causal frame indices [t - (T-1), ..., t] clamping pre-start indices to 0.
+    Input:      step_idx int current step and num_frames int causal history length T.
+    Output:     list[int] of length num_frames.
+    Complexity: O(T) time and memory.
+    Hazards:    None.
+    """
+    return [max(step_idx - k, 0) for k in range(num_frames - 1, -1, -1)]
+
+
+class ActionTokenizer:
+    """Uniform N-bin RT-1 action discretizer over [low, high] for every continuous action dim."""
+
+    def __init__(
+        self,
+        low: list[float] | np.ndarray,
+        high: list[float] | np.ndarray,
+        num_bins: int,
+        action_dim: int,
+        min_num_bins: int,
+    ) -> None:
+        """
+        Purpose:    Validates per-dimension bounds and bin count, precomputing uniform bin widths.
+        Input:      low/high arrays of length action_dim, num_bins int, action_dim int,
+                    min_num_bins int.
+        Output:     Initialized ActionTokenizer.
+        Complexity: O(action_dim) time and memory.
+        Hazards:    ContractViolationError on wrong shapes, high <= low or num_bins < min_num_bins.
+        """
+        self.low = np.asarray(low, dtype=np.float64)
+        self.high = np.asarray(high, dtype=np.float64)
+        self.action_dim = int(action_dim)
+        self.min_num_bins = int(min_num_bins)
+        # NEGATIVE SPACE
+        invariant(
+            self.low.shape == (self.action_dim,),
+            f"Tokenizer low must have {self.action_dim} action dims",
+        )
+        invariant(
+            self.high.shape == (self.action_dim,),
+            f"Tokenizer high must have {self.action_dim} action dims",
+        )
+        invariant(bool(np.all(self.high > self.low)), "Tokenizer requires high > low on all dims")
+        self.num_bins = int(num_bins)
+        invariant(self.num_bins >= self.min_num_bins, f"num_bins must be >= {self.min_num_bins}")
+        self.width = (self.high - self.low) / self.num_bins
+
+    @classmethod
+    def from_limits_file(cls, limits_json: Path, ml: MlSpec) -> ActionTokenizer:
+        """
+        Purpose:    Constructs ActionTokenizer from audit_dataset.py's action_limits.json + MlSpec.
+        Input:      limits_json Path and ml MlSpec from params.yaml.
+        Output:     ActionTokenizer.
+        Complexity: O(action_dim) time and memory.
+        Hazards:    KeyError or ContractViolationError on missing action names or inverted bounds.
+        """
+        raw = json.loads(Path(limits_json).read_text(encoding="utf-8"))
+        low = [float(raw[name]["min"]) for name in ACTION_NAMES]
+        high = [float(raw[name]["max"]) for name in ACTION_NAMES]
+        return cls(low, high, ml.num_bins, ml.action_dim, ml.min_num_bins)
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Purpose:    Serializes tokenizer bounds and bin metadata to a JSON-compatible dictionary.
+        Input:      None.
+        Output:     dict[str, Any].
+        Complexity: O(action_dim) time and memory.
+        Hazards:    None.
+        """
+        return {
+            "names": list(ACTION_NAMES),
+            "low": self.low.tolist(),
+            "high": self.high.tolist(),
+            "num_bins": self.num_bins,
+            "action_dim": self.action_dim,
+            "min_num_bins": self.min_num_bins,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ActionTokenizer:
+        """
+        Purpose:    Reconstructs an ActionTokenizer from a checkpoint or tokenizer.json dictionary.
+        Input:      data dict with low, high, num_bins and optional action_dim/min_num_bins.
+        Output:     ActionTokenizer.
+        Complexity: O(action_dim) time and memory.
+        Hazards:    ContractViolationError on invalid bounds or bin count.
+        """
+        low = data["low"]
+        action_dim = int(data.get("action_dim", len(low)))
+        min_num_bins = int(data.get("min_num_bins", MIN_SPLIT_GROUP))
+        return cls(low, data["high"], int(data["num_bins"]), action_dim, min_num_bins)
+
+    def save(self, path: Path) -> None:
+        """
+        Purpose:    Writes tokenizer JSON metadata atomically to disk.
+        Input:      path Path target file.
+        Output:     None.
+        Complexity: O(action_dim) time and memory.
+        Hazards:    OSError if destination directory is not writable.
+        """
+        Path(path).write_text(json.dumps(self.to_dict(), indent=JSON_INDENT), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> ActionTokenizer:
+        """
+        Purpose:    Loads a saved ActionTokenizer from tokenizer.json on disk.
+        Input:      path Path to tokenizer.json.
+        Output:     ActionTokenizer.
+        Complexity: O(action_dim) time and memory.
+        Hazards:    FileNotFoundError or ContractViolationError on corrupt file.
+        """
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    def encode(self, actions: np.ndarray) -> np.ndarray:
+        """
+        Purpose:    Quantizes continuous actions into discrete bin indices in [0, num_bins - 1].
+        Input:      actions np.ndarray with trailing dimension action_dim.
+        Output:     np.ndarray int64 bin indices of the same shape.
+        Complexity: O(N) in number of action elements N.
+        Hazards:    ContractViolationError if actions contains NaN or Inf.
+        """
+        arr = np.asarray(actions, dtype=np.float64)
+        # NEGATIVE SPACE
+        invariant(bool(np.all(np.isfinite(arr))), "Non-finite action passed to ActionTokenizer")
+        clipped = np.clip(arr, self.low, self.high)
+        bins = np.floor((clipped - self.low) / self.width).astype(np.int64)
+        return np.clip(bins, 0, self.num_bins - 1)
+
+    def decode(self, tokens: np.ndarray) -> np.ndarray:
+        """
+        Purpose:    Maps discrete bin indices back to bin centers (round-trip error <= width / 2).
+        Input:      tokens np.ndarray of integer bin indices.
+        Output:     np.ndarray float64 continuous action values.
+        Complexity: O(N) in number of token elements N.
+        Hazards:    None.
+        """
+        return self.low + (np.asarray(tokens, dtype=np.float64) + HALF_BIN_OFFSET) * self.width
+
+    def bin_centers(self, dim: int) -> np.ndarray:
+        """
+        Purpose:    Returns all num_bins center values for one action dimension (e.g., grip force).
+        Input:      dim int action dimension index.
+        Output:     np.ndarray float64 of shape (num_bins,).
+        Complexity: O(num_bins) time and memory.
+        Hazards:    IndexError if dim is out of bounds.
+        """
+        indices = np.arange(self.num_bins, dtype=np.float64) + HALF_BIN_OFFSET
+        return self.low[dim] + indices * self.width[dim]
+
+
+def cache_prompt_embeddings(
+    cfg: SystemConfig,
+    out_path: Path,
+    model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+    offline_deterministic: bool = False,
+) -> None:
+    """
+    Purpose:    Encodes all four prompt texts from params.yaml once on CPU into an NPZ cache.
+    Input:      cfg SystemConfig, out_path Path, model_name str, offline_deterministic bool.
+    Output:     None (writes out_path NPZ archive).
+    Complexity: O(P * embed_dim) plus encoder forward pass.
+    Hazards:    ImportError if sentence_transformers is absent when offline_deterministic is False.
+    """
+    pids = list(PromptId)
+    ids = [pid.name for pid in pids]
+    texts = [cfg.prompts[pid].text for pid in pids]
+    if offline_deterministic:
+        rng = np.random.default_rng(OFFLINE_EMBED_SEED)
+        vecs = rng.standard_normal((len(ids), cfg.ml.embed_dim)).astype(np.float32)
+        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    else:
+        from sentence_transformers import SentenceTransformer
+
+        vecs = (
+            SentenceTransformer(model_name, device="cpu")
+            .encode(texts, normalize_embeddings=True)
+            .astype(np.float32)
+        )
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out_path, ids=np.array(ids), texts=np.array(texts), embeddings=vecs)
+
+
+def load_embeddings(npz_path: Path, whiten: bool = True) -> dict[str, np.ndarray]:
+    """
+    Purpose:    Loads prompt embeddings from NPZ and optionally applies SVD simplex whitening so
+                one-word blue/red swaps have exact -1/(P-1) pairwise cosine separation.
+    Input:      npz_path Path and whiten bool.
+    Output:     dict[str, np.ndarray] mapping prompt name to unit-norm float32 vector.
+    Complexity: O(P^2 * embed_dim) SVD over P prompts.
+    Hazards:    FileNotFoundError if npz_path does not exist.
+    """
+    data = np.load(npz_path)
+    ids = [str(x) for x in data["ids"]]
+    vecs = data["embeddings"].astype(np.float64)
+    if whiten and len(ids) >= MIN_WHITEN_PROMPTS:
+        centered = vecs - vecs.mean(axis=0, keepdims=True)
+        u_mat, s_vals, vt_mat = np.linalg.svd(centered, full_matrices=False)
+        keep = s_vals > SVD_REL_TOL * s_vals[0]
+        vecs = (u_mat[:, keep] * np.sqrt(len(ids) - 1.0)) @ vt_mat[keep]
+        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    return {k: v.astype(np.float32) for k, v in zip(ids, vecs, strict=True)}
+
+
+def _compute_route_labels(
+    phase: np.ndarray, dq1: np.ndarray, valid: np.ndarray, target_bin: str
+) -> np.ndarray:
+    """
+    Purpose:    Builds dense auxiliary bin routing labels (0=blue, 1=red, -1=ignore) spanning
+                MICRO_LIFT through the onset of lateral base swing during CARRY_TO_BIN.
+    Input:      phase int64 array, dq1 float64 array, valid bool array and target_bin str.
+    Output:     np.ndarray int64 route labels of length len(dq1).
+    Complexity: O(T) time and memory.
+    Hazards:    None.
+    """
+    n_steps = len(dq1)
+    labels = np.full(n_steps, ROUTE_IGNORE_LABEL, dtype=np.int64)
+    carry_mask = (
+        (phase[:n_steps] == int(EpisodePhase.CARRY_TO_BIN))
+        & valid
+        & (np.abs(dq1) > ROUTE_ONSET_DQ1_RAD)
+    )
+    hits = np.flatnonzero(carry_mask)
+    if hits.size > 0:
+        onset = int(hits[0])
+        active = np.isin(
+            phase[: onset + 1], (int(EpisodePhase.MICRO_LIFT), int(EpisodePhase.CARRY_TO_BIN))
+        )
+        labels[: onset + 1][active] = ROUTE_BLUE_LABEL if target_bin == "blue" else ROUTE_RED_LABEL
+    return labels
+
+
+def load_usable_episodes(split_dir: Path, arm_dof: int) -> list[dict[str, Any]]:
+    """
+    Purpose:    Loads every clean, bin-verified episode from split_dir/episode_* excluding static
+                HOMING prefix steps and computing auxiliary route and Rule-A cap masks.
+    Input:      split_dir Path and arm_dof int from params.yaml.
+    Output:     list[dict[str, Any]] episode records ready for EpisodeWindowDataset.
+    Complexity: O(E * T) in episodes E and per-episode steps T.
+    Hazards:    ContractViolationError if zero usable episodes exist in split_dir.
+    """
+    episodes: list[dict[str, Any]] = []
+    for ep_dir in sorted(Path(split_dir).glob("episode_*")):
+        meta_p, res_p = ep_dir / "meta.json", ep_dir / "result.json"
+        if not (meta_p.is_file() and res_p.is_file()):
+            continue
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        res = json.loads(res_p.read_text(encoding="utf-8"))
+        if not res["success"] or meta["flags"]:
+            continue
+
+        info = meta["episode"]
+        st = np.load(ep_dir / "steps.npz")
+        targets = st["action"][:-1].astype(np.float64)
+        states = np.concatenate(
+            [
+                st["q_meas"].astype(np.float32),
+                st["fingers"].astype(np.float32),
+                st["grip_force_cmd"].astype(np.float32)[:, None],
+            ],
+            axis=1,
+        )
+        phase = st["phase"].astype(np.int64)
+        homing = phase[:-1] == int(EpisodePhase.HOMING)
+        first_post = int(np.argmax(~homing)) if np.any(~homing) else len(homing)
+        if first_post > 0 and np.max(np.abs(targets[first_post - 1, :arm_dof])) > (
+            HOMING_BOUNDARY_DQ_RAD
+        ):
+            homing[first_post - 1] = False
+
+        valid = (
+            st["action_valid"][:-1].astype(bool)
+            & np.all(np.isfinite(targets), axis=1)
+            & np.all(np.isfinite(states[:-1]), axis=1)
+            & (~homing)
+        )
+        episodes.append(
+            {
+                "name": ep_dir.name,
+                "dir": ep_dir,
+                "prompt_name": info["prompt_name"],
+                "stiffness_class": info["stiffness_class"],
+                "mass_class": info["mass_class"],
+                "targets": targets,
+                "states": states,
+                "valid": valid,
+                "route": _compute_route_labels(phase, targets[:, 0], valid, info["target_bin"]),
+                "cap_active": info["stiffness_class"] == "soft" and info["mass_class"] == "light",
+            }
+        )
+    # NEGATIVE SPACE
+    invariant(len(episodes) > 0, f"No usable episodes found in {split_dir}")
+    return episodes
+
+
+def split_by_episode(
+    episodes: list[dict[str, Any]], val_fraction: float, seed: int = DEFAULT_SPLIT_SEED
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Purpose:    Performs a stratified episode-level train/val split across (prompt, stiffness,
+                mass) cells so frames from the same episode never leak across splits.
+    Input:      episodes list, val_fraction float from params.yaml and seed int.
+    Output:     (train_eps, val_eps) tuple of episode lists.
+    Complexity: O(E log E) in episode count E.
+    Hazards:    Falls back to val_eps = train_eps[:1] when every cell has only one episode.
+    """
+    cells: dict[tuple[str, str, str], list[dict[str, Any]]] = collections.defaultdict(list)
+    for ep in episodes:
+        cells[(ep["prompt_name"], ep["stiffness_class"], ep["mass_class"])].append(ep)
+    rng = random.Random(seed)
+    train_eps: list[dict[str, Any]] = []
+    val_eps: list[dict[str, Any]] = []
+    for key in sorted(cells):
+        group = sorted(cells[key], key=lambda e: e["name"])
+        rng.shuffle(group)
+        n_val = max(MIN_SPLIT_GROUP, round(val_fraction * len(group))) if len(group) > 1 else 0
+        val_eps.extend(group[:n_val])
+        train_eps.extend(group[n_val:])
+    return train_eps, (val_eps if val_eps else train_eps[:1])
+
+
+class EpisodeWindowDataset(Dataset):
+    """Causal multi-frame RGB + proprioception window dataset with params.yaml augmentation."""
+
+    def __init__(
+        self,
+        episodes: list[dict[str, Any]],
+        tokenizer: ActionTokenizer,
+        embeddings: dict[str, np.ndarray],
+        ml: MlSpec,
+        augment: bool = False,
+    ) -> None:
+        """
+        Purpose:    Pre-encodes discrete target action tokens and indexes every valid step across
+                    the supplied episodes.
+        Input:      episodes list, tokenizer ActionTokenizer, embeddings dict, ml MlSpec and
+                    augment bool.
+        Output:     Initialized EpisodeWindowDataset.
+        Complexity: O(E * T) in total valid transitions.
+        Hazards:    None.
+        """
+        self.episodes = episodes
+        self.embeddings = embeddings
+        self.ml = ml
+        self.augment = augment
+        self.state_noise = np.asarray(ml.state_noise_std, dtype=np.float32)
+        self.encoded = [
+            tokenizer.encode(np.where(ep["valid"][:, None], ep["targets"], 0.0)) for ep in episodes
+        ]
+        self.index_pairs = [
+            (ep_i, int(t)) for ep_i, ep in enumerate(episodes) for t in np.flatnonzero(ep["valid"])
+        ]
+
+    def __len__(self) -> int:
+        """
+        Purpose:    Returns total number of valid training/validation transition windows.
+        Input:      None.
+        Output:     int dataset length.
+        Complexity: O(1) time, O(1) memory.
+        Hazards:    None.
+        """
+        return len(self.index_pairs)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        """
+        Purpose:    Loads one causal frame/state window, applies optional photometric and state
+                    jitter from params.yaml and returns normalized PyTorch tensors.
+        Input:      idx int sample index.
+        Output:     dict[str, torch.Tensor] containing frames, states, prompt, tokens, target,
+                    route_label and cap_active.
+        Complexity: O(T * H * W) image IO and normalization.
+        Hazards:    AttributeError/ValueError if an expected PNG frame is missing on disk.
+        """
+        ep_i, step_t = self.index_pairs[idx]
+        ep = self.episodes[ep_i]
+        win = window_indices(step_t, self.ml.num_frames)
+
+        rgb_list = []
+        for f_idx in win:
+            bgr = cv2.imread(str(ep["dir"] / "frames" / f"{f_idx:03d}.png"), cv2.IMREAD_COLOR)
+            rgb_list.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        rgb = np.stack(rgb_list, axis=0).astype(np.float32)
+        raw_states = ep["states"][win].copy()
+
+        if self.augment:
+            contrast = self.ml.contrast_jitter
+            gain = np.random.uniform(1.0 - contrast, 1.0 + contrast)
+            offset = np.random.uniform(-self.ml.brightness_jitter, self.ml.brightness_jitter)
+            rgb = np.clip(rgb * gain + offset, 0.0, UINT8_MAX)
+            raw_states += (
+                np.random.normal(0.0, 1.0, size=raw_states.shape).astype(np.float32)
+                * self.state_noise
+            )
+
+        return {
+            "frames": torch.from_numpy(preprocess_frames(rgb, self.ml)),
+            "states": torch.from_numpy(preprocess_state(raw_states, self.ml)),
+            "prompt": torch.from_numpy(self.embeddings[ep["prompt_name"]]),
+            "tokens": torch.from_numpy(self.encoded[ep_i][step_t]),
+            "target": torch.from_numpy(ep["targets"][step_t].astype(np.float32)),
+            "route_label": torch.tensor(ep["route"][step_t], dtype=torch.long),
+            "cap_active": torch.tensor(float(ep["cap_active"]), dtype=torch.float32),
+        }
+
+
+def main() -> None:
+    """
+    Purpose:    CLI entry point caching all 4 MiniLM prompt embeddings from params.yaml.
+    Input:      None (reads sys.argv).
+    Output:     None.
+    Complexity: O(P * embed_dim) plus SentenceTransformer forward pass.
+    Hazards:    ContractViolationError on invalid params.yaml.
+    """
+    parser = argparse.ArgumentParser(description="Cache MiniLM prompt embeddings from params.yaml")
+    parser.add_argument("--params", default=str(_default_params_yaml()))
+    parser.add_argument("--out", default="/workspace/data/prompt_embeddings.npz")
+    parser.add_argument("--offline", action="store_true")
+    args = parser.parse_args()
+    cfg = SystemConfig.from_yaml(Path(args.params))
+    cache_prompt_embeddings(cfg, Path(args.out), offline_deterministic=args.offline)
+    print(f"Cached {len(cfg.prompts)} prompt embeddings -> {args.out}")
+
+
+if __name__ == "__main__":
+    main()

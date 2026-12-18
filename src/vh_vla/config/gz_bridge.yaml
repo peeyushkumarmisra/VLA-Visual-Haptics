@@ -1,0 +1,34 @@
+# gz_bridge.yaml: one-way Gazebo Harmonic -> ROS 2 bridge for /clock and dual 30 Hz cameras.
+
+# --- Simulation clock ---
+- ros_topic_name: "/clock"
+  gz_topic_name: "/clock"
+  ros_type_name: "rosgraph_msgs/msg/Clock"
+  gz_type_name: "gz.msgs.Clock"
+  direction: GZ_TO_ROS
+
+# --- Side wrist camera ---
+- ros_topic_name: "/cam_side/image"
+  gz_topic_name: "/cam_side/image"
+  ros_type_name: "sensor_msgs/msg/Image"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
+
+- ros_topic_name: "/cam_side/camera_info"
+  gz_topic_name: "/cam_side/camera_info"
+  ros_type_name: "sensor_msgs/msg/CameraInfo"
+  gz_type_name: "gz.msgs.CameraInfo"
+  direction: GZ_TO_ROS
+
+# --- Top arena camera ---
+- ros_topic_name: "/cam_top/image"
+  gz_topic_name: "/cam_top/image"
+  ros_type_name: "sensor_msgs/msg/Image"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
+
+- ros_topic_name: "/cam_top/camera_info"
+  gz_topic_name: "/cam_top/camera_info"
+  ros_type_name: "sensor_msgs/msg/CameraInfo"
+  gz_type_name: "gz.msgs.CameraInfo"
+  direction: GZ_TO_ROS
