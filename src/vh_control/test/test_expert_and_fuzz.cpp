@@ -29,6 +29,7 @@ using vh_control::core::BinId;
 using vh_control::core::compute_gripper_efforts;
 using vh_control::core::EpisodePhase;
 using vh_control::core::ExpertFsm;
+using vh_control::core::FingerPair;
 using vh_control::core::HapticTracker;
 using vh_control::core::Interval;
 using vh_control::core::JointAngles;
@@ -391,6 +392,56 @@ TEST(ExpertAndFuzzTest, ExpertSorts120RandomizedTrainAndEvalEpisodesWithZeroSafe
     for (std::uint32_t ep = 0; ep < kExpertEpisodeCount; ++ep) {
         run_expert_episode(ep, cfg, kin, expert, tracker, shield, rng);
     }
+}
+
+/**
+ * Purpose:    Proves an expert that loses its block during the carry fails with GRIP_LOST and opens
+ *             the gripper instead of finishing as done.
+ * Input:      None.
+ * Output:     None.
+ * Complexity: O(T) time, T = control ticks.
+ * Hazards:    None.
+ */
+TEST(ExpertAndFuzzTest, ExpertFailsWithGripLostWhenBlockSlipsOutDuringCarry) {
+    const auto cfg = SystemConfig::from_yaml_file(VH_PARAMS_YAML_PATH);
+    const auto kin = UrdfKinematics::from_urdf_file(VH_TEST_URDF_PATH);
+    ExpertFsm expert(cfg, kin);
+    HapticTracker tracker(cfg);
+    SimplexShield shield(cfg, kin);
+    MockPlant plant(cfg, kin, MysteryBlockTruth{});
+    const double dt_s = 1.0 / cfg.control_rate;
+    const FingerPair empty_grip{cfg.finger_limits[0], cfg.finger_limits[0]};
+
+    shield.reset(plant.q_measured());
+    expert.start_episode(1U, PromptId::kStiff0, plant.q_measured(), 0.0);
+    bool reached_carry = false;
+    for (int tick = 0; tick < kMaxExpertTicks && !expert.is_resting(); ++tick) {
+        const double now_s = static_cast<double>(tick) * dt_s;
+        const bool carrying = (expert.phase() == EpisodePhase::kCarryToBin);
+        reached_carry = reached_carry || carrying;
+        tracker.update_kinematics(now_s, plant.q_measured(),
+                                  carrying ? empty_grip : plant.fingers_m(),
+                                  shield.applied_force_n());
+        tracker.update_observation(plant.observe_camera(now_s), !carrying);
+
+        const auto haptic = tracker.evaluate(now_s);
+        const auto out = expert.tick(now_s, plant.q_measured(), haptic);
+        if (out.clear_haptic_reference) {
+            tracker.clear_reference();
+        }
+        if (out.emit_new_trajectory) {
+            plant.command_trajectory(out.trajectory_goal, out.trajectory_duration_s, now_s);
+        }
+        const bool in_carry = kin.is_in_carry_zone(plant.q_measured(), cfg.carry_z, cfg.carry_yaw);
+        const auto force = shield.step_force(out.requested_force_n, haptic, in_carry, true, now_s);
+        plant.step(dt_s, now_s + dt_s, force.safe_force_n);
+        if (expert.phase() == EpisodePhase::kFailed) {
+            EXPECT_EQ(out.failure_code, "GRIP_LOST");
+            EXPECT_NEAR(out.requested_force_n, cfg.open_force, kTightTol);
+        }
+    }
+    EXPECT_TRUE(reached_carry);
+    EXPECT_EQ(expert.phase(), EpisodePhase::kFailed);
 }
 
 /**

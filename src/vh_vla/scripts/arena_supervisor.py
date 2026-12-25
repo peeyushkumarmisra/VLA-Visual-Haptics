@@ -62,6 +62,12 @@ ROUND_STIFFNESS_DIGITS = 2
 ROUND_PHYSICS_DIGITS = 4
 JSON_INDENT = 2
 ZERO_EPS = 0
+TERMINAL_PHASES = (ExecutorStatus.PHASE_DONE, ExecutorStatus.PHASE_FAILED)
+RESTING_PHASES = (ExecutorStatus.PHASE_IDLE, *TERMINAL_PHASES)
+
+
+class EpisodeFaultError(RuntimeError):
+    """One episode broke (rejected, timed out or block fell); the run itself can go on."""
 
 
 def _resolve_params_yaml(explicit_path: str | None) -> Path:
@@ -213,6 +219,7 @@ class ArenaSupervisor(Node):
         self.gz_block_xyz: tuple[float, float, float] | None = None
 
         self.recording = False
+        self.awaiting_start = False
         self.active_episode_id: int | None = None
         self.frames_bgr: list[np.ndarray] = []
         self.step_rows: list[dict[str, Any]] = []
@@ -277,13 +284,18 @@ class ArenaSupervisor(Node):
 
     def _on_status(self, msg: ExecutorStatus) -> None:
         """
-        Purpose:    Stores the latest 50 Hz ExecutorStatus telemetry thread-safely.
+        Purpose:    Stores the latest 50 Hz ExecutorStatus telemetry thread-safely. After a start
+                    request, drops leftovers of the previous episode until the new one moves.
         Input:      msg vh_interfaces.msg.ExecutorStatus.
         Output:     None.
         Complexity: O(1) time, O(1) memory.
         Hazards:    None.
         """
         with self.lock:
+            if self.awaiting_start:
+                if msg.episode_id != self.active_episode_id or msg.phase in RESTING_PHASES:
+                    return
+                self.awaiting_start = False
             self.latest_status = msg
 
     def _on_sample_tick(self) -> None:
@@ -358,6 +370,7 @@ class ArenaSupervisor(Node):
                 "k": f"{ep['stiffness_n_per_m']:.2f}",
                 "c": f"{ep['damping_n_s_per_m']:.4f}",
                 "mu": f"{self.cfg.friction_mu:.3f}",
+                "slip": f"{self.cfg.contact_slip:.3e}",
                 "rigid": "false",
             },
         ).toxml()
@@ -401,15 +414,17 @@ class ArenaSupervisor(Node):
                 timeout=GZ_SUBPROC_TIMEOUT_S,
             )
         time.sleep(sup.post_spawn_settle)
+        with self.lock:
+            self.gz_zmin = None
 
     def _check_watchdog(self, low_rtf_since: float | None) -> float | None:
         """
-        Purpose:    Aborts cleanly if any entity falls below entity_fall_z_min or Gazebo RTF stays
-                    below min_rtf_threshold longer than low_rtf_max_duration.
+        Purpose:    Faults the episode if any entity falls below entity_fall_z_min, and aborts the
+                    run if Gazebo RTF stays below min_rtf_threshold for low_rtf_max_duration.
         Input:      low_rtf_since float | None, monotonic timestamp when low RTF started.
         Output:     float | None updated low-RTF start timestamp.
         Complexity: O(1) time, O(1) memory.
-        Hazards:    Calls sys.exit(WATCHDOG_EXIT_CODE) when a simulation fault trips.
+        Hazards:    EpisodeFaultError on a fall. Calls sys.exit(WATCHDOG_EXIT_CODE) on low RTF.
         """
         sup = self.cfg.supervisor
         with self.lock:
@@ -417,10 +432,7 @@ class ArenaSupervisor(Node):
         now = time.monotonic()
         # NEGATIVE SPACE
         if zmin is not None and zmin < sup.entity_fall_z_min:
-            self.get_logger().error(
-                f"WATCHDOG TRIP: entity z={zmin:.3f} m < {sup.entity_fall_z_min:.3f} m"
-            )
-            sys.exit(WATCHDOG_EXIT_CODE)
+            raise EpisodeFaultError("ENTITY_FELL")
         if rtf is not None and rtf < sup.min_rtf_threshold:
             low_rtf_since = low_rtf_since or now
             if (now - low_rtf_since) > sup.low_rtf_max_duration:
@@ -525,7 +537,10 @@ class ArenaSupervisor(Node):
             flags.append("too_short")
 
         (tmp_dir / "meta.json").write_text(
-            json.dumps({"episode": ep, "num_steps": n_steps, "flags": flags}, indent=JSON_INDENT),
+            json.dumps(
+                {"episode": ep, "mode": self.args.mode, "num_steps": n_steps, "flags": flags},
+                indent=JSON_INDENT,
+            ),
             encoding="utf-8",
         )
         (tmp_dir / "result.json").write_text(
@@ -545,6 +560,28 @@ class ArenaSupervisor(Node):
         )
         os.replace(tmp_dir, final_dir)
 
+    def _wait_executor_resting(self) -> None:
+        """
+        Purpose:    Spins until the executor reports a resting phase, so a start is not rejected
+                    because an earlier episode is still finishing.
+        Input:      None.
+        Output:     None.
+        Complexity: O(T) over spin ticks.
+        Hazards:    EpisodeFaultError when the executor stays busy or silent for episode_timeout.
+        """
+        sup = self.cfg.supervisor
+        with self.lock:
+            self.awaiting_start = False
+            self.latest_status = None
+        deadline = time.monotonic() + sup.episode_timeout
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=sup.spin_step)
+            with self.lock:
+                st = self.latest_status
+            if st is not None and st.phase in RESTING_PHASES:
+                return
+        raise EpisodeFaultError("EXECUTOR_BUSY")
+
     def _run_one_episode(
         self, ep: dict[str, Any], mode_const: int, low_rtf_since: float | None
     ) -> tuple[ExecutorStatus, str, bool, float | None]:
@@ -554,25 +591,31 @@ class ArenaSupervisor(Node):
         Input:      ep schedule dict, mode_const StartEpisode mode, low_rtf_since watchdog timer.
         Output:     (final_status, landed_bin_name, success_bool, updated_low_rtf_since).
         Complexity: O(T) over episode spin ticks.
-        Hazards:    RuntimeError when StartEpisode is rejected or episode exceeds episode_timeout.
+        Hazards:    EpisodeFaultError when StartEpisode is rejected, the block falls or the episode
+                    exceeds episode_timeout.
         """
         sup = self.cfg.supervisor
+        with self.lock:
+            self.frames_bgr.clear()
+            self.step_rows.clear()
+            self.dropped_frames = 0
+        self._wait_executor_resting()
         self._respawn_block(ep)
         req = StartEpisode.Request()
         req.episode_id = ep["episode_id"]
         req.mode = mode_const
         req.prompt_id = ep["prompt_id"]
         req.enable_shield = not self.args.disable_shield
+        with self.lock:
+            self.active_episode_id = ep["episode_id"]
+            self.latest_status = None
+            self.awaiting_start = True
         fut = self.start_cli.call_async(req)
         rclpy.spin_until_future_complete(self, fut, timeout_sec=sup.call_timeout)
         if not fut.done() or not fut.result().accepted:
-            raise RuntimeError(f"StartEpisode rejected for ep {ep['episode_id']}")
+            raise EpisodeFaultError("START_REJECTED")
 
         with self.lock:
-            self.frames_bgr.clear()
-            self.step_rows.clear()
-            self.dropped_frames = 0
-            self.active_episode_id = ep["episode_id"]
             self.recording = True
 
         deadline = time.monotonic() + sup.episode_timeout
@@ -585,7 +628,7 @@ class ArenaSupervisor(Node):
             if (
                 st is not None
                 and st.episode_id == ep["episode_id"]
-                and st.phase in (ExecutorStatus.PHASE_DONE, ExecutorStatus.PHASE_FAILED)
+                and st.phase in TERMINAL_PHASES
             ):
                 final_st = st
                 break
@@ -594,9 +637,7 @@ class ArenaSupervisor(Node):
         with self.lock:
             self.recording = False
         if final_st is None:
-            raise RuntimeError(
-                f"Episode {ep['episode_id']} timed out after {sup.episode_timeout:.1f} s"
-            )
+            raise EpisodeFaultError("SUPERVISOR_TIMEOUT")
 
         time.sleep(sup.post_episode_settle)
         rclpy.spin_once(self, timeout_sec=sup.spin_step)
@@ -607,13 +648,16 @@ class ArenaSupervisor(Node):
     def run(self) -> None:
         """
         Purpose:    Executes the scheduled train or eval run, saving each episode atomically and
-                    appending per-episode outcomes to summary.csv.
+                    appending per-episode outcomes to summary.csv. Policy rollouts go to
+                    <split>_policy, so they never mix with expert demonstrations.
         Input:      None.
         Output:     None.
         Complexity: O(E * T) over episodes E and per-episode ticks T.
-        Hazards:    RuntimeError when /control/start_episode is unavailable within timeout.
+        Hazards:    RuntimeError when /control/start_episode is unavailable within timeout, or
+                    after max_consecutive_faults broken episodes in a row.
         """
-        split_dir = Path(self.args.out_dir) / self.args.split
+        is_policy = self.args.mode == "policy"
+        split_dir = Path(self.args.out_dir) / (self.args.split + ("_policy" if is_policy else ""))
         split_dir.mkdir(parents=True, exist_ok=True)
         seed = TRAIN_SCHEDULE_SEED if self.args.split == "train" else EVAL_SCHEDULE_SEED
         schedule = build_schedule(self.cfg, self.args.split, self.args.episodes_per_cell, seed)
@@ -637,15 +681,31 @@ class ArenaSupervisor(Node):
         limit = len(schedule) if self.args.max_episodes <= ZERO_EPS else self.args.max_episodes
         low_rtf_since: float | None = None
         wins = 0
+        skipped = 0
+        faults_in_row = 0
 
         for ep in schedule[:limit]:
             ep_dir = split_dir / f"episode_{ep['episode_id']:05d}"
             if ep_dir.exists() and not self.args.overwrite:
+                skipped += 1
                 continue
 
-            final_st, landed, ok, low_rtf_since = self._run_one_episode(
-                ep, mode_const, low_rtf_since
-            )
+            try:
+                final_st, landed, ok, low_rtf_since = self._run_one_episode(
+                    ep, mode_const, low_rtf_since
+                )
+                faults_in_row = 0
+            except EpisodeFaultError as fault:
+                with self.lock:
+                    self.recording = False
+                self.get_logger().error(f"[ep {ep['episode_id']:03d}] fault: {fault}")
+                final_st = ExecutorStatus(
+                    episode_id=ep["episode_id"],
+                    phase=ExecutorStatus.PHASE_FAILED,
+                    failure_code=str(fault),
+                )
+                landed, ok = "none", False
+                faults_in_row += 1
             wins += int(ok)
             self._save_episode_atomic(split_dir, ep, final_st, landed, ok)
 
@@ -671,8 +731,13 @@ class ArenaSupervisor(Node):
                 f"[ep {ep['episode_id']:03d}] {ep['prompt_name']} "
                 f"{ep['stiffness_class']}/{ep['mass_class']} -> {landed} (ok={ok})"
             )
+            if faults_in_row >= self.cfg.supervisor.max_consecutive_faults:
+                raise RuntimeError(f"Stopping run: {faults_in_row} broken episodes in a row")
 
-        self.get_logger().info(f"Completed run: {wins} successful episodes in {split_dir}")
+        self.get_logger().info(
+            f"Completed run: {wins} successful episodes in {split_dir}, "
+            f"{skipped} skipped because they already exist (--overwrite redoes them)"
+        )
 
 
 def main() -> None:

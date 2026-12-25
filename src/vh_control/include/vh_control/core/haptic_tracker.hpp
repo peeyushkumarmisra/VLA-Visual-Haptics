@@ -51,6 +51,7 @@ struct HapticSnapshot {
     double w0_px{0.0};
     double eps_vis{0.0};
     double dy_rel_px{0.0};
+    bool grip_lost{false};
 };
 
 /** Stamp-deterministic haptic state tracker with causal W0 latching and occlusion checks. */

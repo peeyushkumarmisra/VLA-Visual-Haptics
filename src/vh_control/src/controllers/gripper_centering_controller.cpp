@@ -107,7 +107,8 @@ CallbackReturn GripperCenteringController::on_configure(
 
     const auto qos_depth = static_cast<std::size_t>(cfg_.perception.qos_depth);
     force_sub_ = node->create_subscription<std_msgs::msg::Float64>(
-        force_topic_, rclcpp::QoS(qos_depth), [this](const std_msgs::msg::Float64::SharedPtr& msg) {
+        force_topic_, rclcpp::QoS(qos_depth),
+        [this](const std_msgs::msg::Float64::ConstSharedPtr& msg) {
             // NEGATIVE SPACE
             if (!std::isfinite(msg->data)) {
                 return;

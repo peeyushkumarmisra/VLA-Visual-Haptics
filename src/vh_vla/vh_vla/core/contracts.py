@@ -540,6 +540,7 @@ class ExpertSpec:
     probe_timeout_base: float
     max_policy_step: float
     max_policy_steps: int
+    policy_action_timeout: float
     policy_home_time: float
     policy_done_tol: float
     max_regrasps: int
@@ -592,6 +593,7 @@ class SupervisorSpec:
     post_episode_settle: float
     min_rtf_threshold: float
     low_rtf_max_duration: float
+    max_consecutive_faults: int
     action_deadband_ratio: float
     min_tokenizer_bound: float
     action_limit_margin: float
@@ -749,6 +751,7 @@ def _build_expert_spec(
         probe_timeout_base=_float(exec_tun, "probe_timeout_base", t_sec),
         max_policy_step=_float(exec_tun, "max_policy_step", t_sec),
         max_policy_steps=_int(exec_tun, "max_policy_steps", t_sec),
+        policy_action_timeout=_float(exec_tun, "policy_action_timeout", t_sec),
         policy_home_time=_float(exec_tun, "policy_home_time", t_sec),
         policy_done_tol=_float(exec_tun, "policy_done_tol", t_sec),
         max_regrasps=_int(exec_fix, "max_regrasps", f_sec),
@@ -823,6 +826,7 @@ def _build_supervisor_spec(
         post_episode_settle=_float(sup_tun, "post_episode_settle", t_sec),
         min_rtf_threshold=_float(sup_tun, "min_rtf_threshold", t_sec),
         low_rtf_max_duration=_float(sup_tun, "low_rtf_max_duration", t_sec),
+        max_consecutive_faults=_int(sup_tun, "max_consecutive_faults", t_sec),
         action_deadband_ratio=_float(sup_tun, "action_deadband_ratio", t_sec),
         min_tokenizer_bound=_float(sup_tun, "min_tokenizer_bound", t_sec),
         action_limit_margin=_float(sup_tun, "action_limit_margin", t_sec),
@@ -894,7 +898,7 @@ class SystemConfig:
     Every value of params.yaml: typed, checked and frozen.
 
     Units: forces N, masses kg, stiffness N/m, damping N*s/m, lengths m, angles rad, rates Hz,
-    ages and timeouts s, slip_threshold and border_margin px, areas px^2.
+    ages and timeouts s, slip_threshold and border_margin px, areas px^2, contact_slip m/s per N.
     """
 
     gravity: float
@@ -918,6 +922,7 @@ class SystemConfig:
     regrasp_force: float
     heavy_carry_force: float
     max_squeeze_force: float
+    contact_slip: float
 
     centering_stiffness: float
     centering_damping: float
@@ -982,6 +987,7 @@ class SystemConfig:
         # CONTRACT
         invariant(self.contact_faces > 0, "contact_faces must be positive")
         invariant(self.open_force < 0.0, "open_force must be negative (outward effort)")
+        invariant(self.contact_slip >= 0.0, "contact_slip must be >= 0")
         invariant(
             0.0
             < self.contact_force
@@ -1107,6 +1113,7 @@ class SystemConfig:
             regrasp_force=_float(sh_tun, "regrasp_force", sh_t),
             heavy_carry_force=_float(sh_tun, "heavy_carry_force", sh_t),
             max_squeeze_force=_float(sh_tun, "max_squeeze_force", sh_t),
+            contact_slip=_float(sh_tun, "contact_slip", sh_t),
             centering_stiffness=_float(gr_tun, "centering_stiffness", gr_t),
             centering_damping=_float(gr_tun, "centering_damping", gr_t),
             max_finger_effort=_float(gr_fix, "max_finger_effort", gr_f),

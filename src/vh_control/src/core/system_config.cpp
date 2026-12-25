@@ -473,6 +473,7 @@ ExpertSpec load_expert_spec(const FlatYamlMap& leaves, std::string_view ex_tun,
     exp.probe_timeout_base = req_double(leaves, ex_tun, "probe_timeout_base");
     exp.max_policy_step = req_double(leaves, ex_tun, "max_policy_step");
     exp.max_policy_steps = req_int(leaves, ex_tun, "max_policy_steps");
+    exp.policy_action_timeout = req_double(leaves, ex_tun, "policy_action_timeout");
     exp.policy_home_time = req_double(leaves, ex_tun, "policy_home_time");
     exp.policy_done_tol = req_double(leaves, ex_tun, "policy_done_tol");
 
@@ -604,7 +605,7 @@ void SystemConfig::validate() const {
               "Invalid IkSpec settings in params.yaml");
     invariant(expert.motion_time_scale > 0.0 && expert.expert_joint_tol > 0.0 &&
                   expert.min_eps_samples > 0 && expert.max_regrasps >= 0 &&
-                  expert.max_fsm_transitions_per_tick > 0,
+                  expert.max_fsm_transitions_per_tick > 0 && expert.policy_action_timeout > 0.0,
               "Invalid ExpertSpec settings in params.yaml");
     invariant(perception.tile_width > 0 && perception.tile_height > 0 &&
                   perception.tile_width == contact_faces * perception.tile_height,

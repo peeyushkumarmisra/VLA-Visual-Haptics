@@ -111,7 +111,8 @@ class TestStep1Contracts(unittest.TestCase):
 
     def test_coulomb_physics_violation_is_rejected(self) -> None:
         """
-        Purpose:    Proves tuning probe_force too high is refused when heavy blocks stop slipping.
+        Purpose:    Proves params.yaml refuses a negative contact_slip and a probe_force so high
+                    that heavy blocks stop slipping.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = file size.
@@ -121,6 +122,8 @@ class TestStep1Contracts(unittest.TestCase):
         too_high_probe = (cfg.probe_force + cfg.soft_carry_force) / float(cfg.contact_faces)
         with self.assertRaisesRegex(ContractViolationError, "will fail to slip"):
             replace(cfg, probe_force=too_high_probe, soft_probe_max_force=too_high_probe)
+        with self.assertRaisesRegex(ContractViolationError, "contact_slip"):
+            replace(cfg, contact_slip=-cfg.contact_slip)
 
     def test_nan_inf_and_unknown_classes_are_rejected_at_boundary(self) -> None:
         """

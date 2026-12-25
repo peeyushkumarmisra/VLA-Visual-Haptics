@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cv_bridge/cv_bridge.hpp>
+#include <functional>
 #include <memory>
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -45,6 +46,8 @@ class DualCamPerceptionNode : public rclcpp::Node {
      * Output:     Initialized DualCamPerceptionNode.
      * Complexity: O(n) in params.yaml file size.
      * Hazards:    ContractViolationError if params.yaml cannot be loaded or fails validation.
+     *             The sync callback needs std::bind: message_filters calls it with nine arguments,
+     *             and only std::bind drops the extra ones.
      */
     DualCamPerceptionNode() : rclcpp::Node("dual_cam_perception_node") {
         const auto params_path = declare_parameter<std::string>("params_yaml_path", "");
@@ -68,9 +71,8 @@ class DualCamPerceptionNode : public rclcpp::Node {
         sync_ = std::make_shared<message_filters::Synchronizer<ApproxPolicy>>(
             ApproxPolicy(sync_queue), side_sub_, top_sub_);
         sync_->setMaxIntervalDuration(rclcpp::Duration::from_seconds(sys_cfg.perception.sync_slop));
-        sync_->registerCallback(
-            [this](const ImageMsg::ConstSharedPtr& side_msg,
-                   const ImageMsg::ConstSharedPtr& top_msg) { on_synced_pair(side_msg, top_msg); });
+        sync_->registerCallback(std::bind(&DualCamPerceptionNode::on_synced_pair, this,
+                                          std::placeholders::_1, std::placeholders::_2));
 
         const auto qos_depth = static_cast<std::size_t>(sys_cfg.perception.qos_depth);
         canvas_pub_ = create_publisher<ImageMsg>(canvas_topic, rclcpp::QoS(qos_depth));

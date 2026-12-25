@@ -10,8 +10,9 @@ shared_contracts:
             soft_probe_max_force: 2.05 # N, covers 256-bin quantization of probe_force
             soft_carry_force: 3.0 # N, Rule A ceiling on soft light blocks
             regrasp_force: 4.5 # N, squeeze after a slip
-            heavy_carry_force: 6.0 # N, heavy or stiff blocks
+            heavy_carry_force: 7.0 # N, heavy or stiff blocks
             max_squeeze_force: 7.0 # N, hard safety-shield ceiling
+            contact_slip: 0.00001 # m/s per N, lets the rigid pads relax; 0.0 brings back the tipping
         fixed: # do not touch: physical world, URDF/SDF hardware limits and experimental design
             gravity: 9.81 # m/s^2
             plate_mass: 0.02 # kg, matches mystery_block.sdf.xacro
@@ -121,6 +122,7 @@ simplex_executor_node:
             probe_timeout_base: 2.0 # s
             max_policy_step: 0.25 # rad
             max_policy_steps: 200
+            policy_action_timeout: 10.0 # s without a policy action before the episode fails
             policy_home_time: 1.2 # s
             policy_done_tol: 0.22 # rad
         fixed: # do not touch: tabletop floor barrier and arena coordinates
@@ -183,6 +185,7 @@ arena_supervisor:
             post_episode_settle: 0.30 # s
             min_rtf_threshold: 0.20
             low_rtf_max_duration: 45.0 # s
+            max_consecutive_faults: 3 # broken episodes in a row before the run stops
             action_deadband_ratio: 0.60 # fraction of bin width zeroed around 0 rad
             min_tokenizer_bound: 0.05 # rad minimum symmetric joint delta range
             action_limit_margin: 1.15 # headroom factor on observed peak deltas

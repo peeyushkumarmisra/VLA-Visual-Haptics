@@ -86,6 +86,7 @@ struct ExpertSpec {
     double probe_timeout_base{0.0};
     double max_policy_step{0.0};
     int max_policy_steps{0};
+    double policy_action_timeout{0.0};
     double policy_home_time{0.0};
     double policy_done_tol{0.0};
     int max_regrasps{0};

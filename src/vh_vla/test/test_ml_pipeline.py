@@ -16,7 +16,12 @@ import numpy as np
 import torch
 from vh_vla.core.contracts import ContractViolationError, PromptId, SystemConfig
 from vh_vla.ml.rt1_lite import RT1Lite, overgrip_penalty
-from vh_vla.ml.tokenizer_and_data import ActionTokenizer, cache_prompt_embeddings, load_embeddings
+from vh_vla.ml.tokenizer_and_data import (
+    ActionTokenizer,
+    cache_prompt_embeddings,
+    load_embeddings,
+    preprocess_frames,
+)
 
 TEST_JOINT_BOUND_RAD = 0.2
 TEST_SAMPLE_A = (0.05, -0.12, 0.0, 0.19)
@@ -31,6 +36,11 @@ FUTURE_PERTURBATION = 10.0
 HIGH_FORCE_LOGIT = 15.0
 MIN_RULE_A_LOSS = 1.0
 GRAD_ZERO_PLACES = 7
+BLACK_PIXEL = 0
+WHITE_PIXEL = 255
+IMAGENET_BLACK = (-2.1179, -2.0357, -1.8044)
+IMAGENET_WHITE = (2.2489, 2.4286, 2.6400)
+NORM_ATOL = 1.0e-3
 
 
 def _find_params_yaml() -> Path:
@@ -76,6 +86,22 @@ class TestStep11And12MlPipeline(unittest.TestCase):
         low = [-TEST_JOINT_BOUND_RAD] * self.cfg.arm_dof + [self.cfg.open_force]
         high = [TEST_JOINT_BOUND_RAD] * self.cfg.arm_dof + [self.cfg.max_squeeze_force]
         return ActionTokenizer(low, high, ml.num_bins, ml.action_dim, ml.min_num_bins)
+
+    def test_preprocess_frames_spans_the_standard_imagenet_range(self) -> None:
+        """
+        Purpose:    Proves black and white pixels map to the standard ImageNet limits, so the image
+                    scale is applied exactly once.
+        Input:      None.
+        Output:     None.
+        Complexity: O(H * W) time and memory.
+        Hazards:    None.
+        """
+        ml = self.cfg.ml
+        shape = (1, ml.image_size, ml.image_size, ml.image_channels)
+        for pixel, expected in ((BLACK_PIXEL, IMAGENET_BLACK), (WHITE_PIXEL, IMAGENET_WHITE)):
+            out = preprocess_frames(np.full(shape, pixel, dtype=np.uint8), ml)
+            for channel, value in enumerate(expected):
+                np.testing.assert_allclose(out[0, channel], value, atol=NORM_ATOL)
 
     def test_action_tokenizer_round_trip_and_nan_rejection(self) -> None:
         """

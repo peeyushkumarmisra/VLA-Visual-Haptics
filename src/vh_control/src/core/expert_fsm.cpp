@@ -539,7 +539,12 @@ ExpertTickOutput ExpertFsm::tick(double now_s, const JointAngles& q_measured,
         slip_detected_in_lift_ = true;
     }
 
-    advance_fsm_queue(now_s, q_measured);
+    // NEGATIVE SPACE
+    if (phase_ == EpisodePhase::kCarryToBin && haptic.grip_lost) {
+        fail_episode("GRIP_LOST", q_measured, now_s);
+    } else {
+        advance_fsm_queue(now_s, q_measured);
+    }
 
     ExpertTickOutput out;
     out.phase = phase_;

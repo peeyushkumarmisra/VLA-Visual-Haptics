@@ -181,6 +181,8 @@ HapticSnapshot HapticTracker::evaluate(double now_s) const {
     HapticSnapshot snap;
     snap.is_settled = settled_since_s_.has_value();
     snap.reference_latched = reference_.has_value();
+    snap.grip_lost =
+        last_joint_stamp_s_.has_value() && is_grip_lost(last_fingers_, last_applied_force_n_);
     if (reference_.has_value()) {
         snap.w0_px = reference_->w0_px;
     }

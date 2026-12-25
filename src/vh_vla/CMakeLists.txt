@@ -12,11 +12,12 @@ find_package(ament_cmake_python REQUIRED)
 ament_python_install_package(${PROJECT_NAME})
 
 # --- Scripts ---
+# file(CHMOD) resolves relative paths against the build folder, so they must be absolute
 file(
     CHMOD
-        scripts/arena_supervisor.py
-        scripts/audit_dataset.py
-        scripts/onnx_policy_client.py
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/arena_supervisor.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_dataset.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/onnx_policy_client.py"
     PERMISSIONS
         OWNER_READ OWNER_WRITE OWNER_EXECUTE
         GROUP_READ GROUP_EXECUTE
@@ -53,6 +54,10 @@ if(BUILD_TESTING)
         APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
         ENV ROS_PYTHON_CHECK_FIELDS=1
         TIMEOUT 60
+    )
+    ament_add_pytest_test(test_arena_supervisor test/test_arena_supervisor.py
+        APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/scripts
+        TIMEOUT 30
     )
 endif()
 

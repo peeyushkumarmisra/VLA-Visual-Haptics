@@ -410,6 +410,7 @@ class SimplexExecutorNode : public rclcpp::Node {
         publish_trajectory(last_arm_cmd_.trajectory);
         policy_requested_force_n_ = msg.grip_force_n;
         ++policy_steps_;
+        last_policy_action_s_ = now().seconds();
 
         if (policy_steps_ >= max_policy_steps_) {
             finish_policy_episode(EpisodePhase::kFailed, "POLICY_MAX_STEPS",
@@ -574,11 +575,18 @@ class SimplexExecutorNode : public rclcpp::Node {
                 shield_->reset(q_measured_);
                 last_arm_cmd_.q_cmd_rad = q_measured_;
                 phase_ = EpisodePhase::kApproach;
+                last_policy_action_s_ = now_s;
                 step_label_ = "policy_closed_loop";
             }
             return;
         }
         if (phase_ == EpisodePhase::kApproach) {
+            // NEGATIVE SPACE
+            if ((now_s - last_policy_action_s_) > cfg_.expert.policy_action_timeout) {
+                finish_policy_episode(EpisodePhase::kFailed, "POLICY_ACTION_TIMEOUT",
+                                      cfg_.expert.fail_home_duration);
+                return;
+            }
             last_force_cmd_ = shield_->step_force(policy_requested_force_n_, haptic, in_carry,
                                                   shield_enabled_, now_s);
             publish_grip_force(last_force_cmd_.safe_force_n);
@@ -698,6 +706,7 @@ class SimplexExecutorNode : public rclcpp::Node {
 
     double policy_requested_force_n_{0.0};
     int policy_steps_{0};
+    double last_policy_action_s_{0.0};
     bool seen_grip_{false};
     bool seen_route_{false};
     bool seen_release_{false};

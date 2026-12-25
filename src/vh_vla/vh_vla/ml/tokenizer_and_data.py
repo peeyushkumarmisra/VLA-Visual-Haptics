@@ -61,13 +61,14 @@ def preprocess_frames(frames_rgb: np.ndarray, ml: MlSpec) -> np.ndarray:
     """
     Purpose:    Normalizes (T, H, W, 3) uint8/float RGB frames with ImageNet stats from params.yaml
                 and transposes to contiguous NCHW (T, 3, H, W) float32.
-    Input:      frames_rgb np.ndarray and ml MlSpec owning imagenet_mean_rgb and imagenet_std_rgb.
+    Input:      frames_rgb np.ndarray on the 0-255 scale and ml MlSpec owning imagenet_mean_rgb
+                and imagenet_std_rgb on the same 0-255 scale.
     Output:     np.ndarray contiguous float32 array of shape (T, 3, H, W).
     Complexity: O(T * H * W) time and memory.
     Hazards:    ValueError if frames_rgb is not 4D with trailing RGB channel dimension.
     """
-    mean = np.asarray(ml.imagenet_mean_rgb, dtype=np.float32) * UINT8_MAX
-    std = np.asarray(ml.imagenet_std_rgb, dtype=np.float32) * UINT8_MAX
+    mean = np.asarray(ml.imagenet_mean_rgb, dtype=np.float32)
+    std = np.asarray(ml.imagenet_std_rgb, dtype=np.float32)
     norm = (np.asarray(frames_rgb, dtype=np.float32) - mean) / std
     return np.ascontiguousarray(norm.transpose(*CHANNEL_TRANSPOSE_AXES))
 

@@ -218,7 +218,8 @@ class TestVhDescription(unittest.TestCase):
     def test_mystery_block_sdf_expands_for_compliant_and_rigid_regimes(self) -> None:
         """
         Purpose:    Proves both extremes from params.yaml: the lightest soft block gets sliding
-                    plates and springs, while the heaviest rigid block gets fixed plates.
+                    plates and springs, while the heaviest rigid block gets fixed plates. Every
+                    contact carries contact_slip, or DART can tip a held block mid-swing.
         Input:      None.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = size of the expanded XML.
@@ -240,6 +241,7 @@ class TestVhDescription(unittest.TestCase):
             k=str(min_soft_k),
             c=str(crit_damping),
             mu=str(self.cfg.friction_mu),
+            slip=str(self.cfg.contact_slip),
             plate_mass=str(self.cfg.plate_mass),
             rigid="false",
         )
@@ -255,6 +257,7 @@ class TestVhDescription(unittest.TestCase):
             name="block_rigid",
             mass=str(max_heavy_mass),
             mu=str(self.cfg.friction_mu),
+            slip=str(self.cfg.contact_slip),
             plate_mass=str(self.cfg.plate_mass),
             rigid="true",
         )
@@ -273,6 +276,10 @@ class TestVhDescription(unittest.TestCase):
                 iyy = float(_req_text(link, "inertial/inertia/iyy"))
                 izz = float(_req_text(link, "inertial/inertia/izz"))
                 _assert_valid_inertia(ixx, iyy, izz, f"SDF.{label}.{lname}")
+                for col in link.findall("collision"):
+                    for tag in ("slip1", "slip2"):
+                        slip = float(_req_text(col, f"surface/friction/ode/{tag}"))
+                        self.assertEqual(slip, self.cfg.contact_slip, f"{label}.{lname}.{tag}")
 
 
 if __name__ == "__main__":

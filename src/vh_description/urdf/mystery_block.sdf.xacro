@@ -8,6 +8,7 @@
     <xacro:arg name="k"          default="400.0"/>
     <xacro:arg name="c"          default="2.83"/>
     <xacro:arg name="mu"         default="0.8"/>
+    <xacro:arg name="slip"       default="1.0e-5"/>
     <xacro:arg name="rigid"      default="false"/>
     <xacro:arg name="plate_mass" default="0.02"/>
 
@@ -35,13 +36,15 @@
         </material>
     </xacro:macro>
 
-    <!-- Friction -->
+    <!-- Friction; the tiny slip (m/s per N) stands in for the give of real pads -->
     <xacro:macro name="coulomb_surface">
         <surface>
             <friction>
                 <ode>
                     <mu>$(arg mu)</mu>
                     <mu2>$(arg mu)</mu2>
+                    <slip1>$(arg slip)</slip1>
+                    <slip2>$(arg slip)</slip2>
                 </ode>
             </friction>
             <bounce>
