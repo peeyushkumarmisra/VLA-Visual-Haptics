@@ -55,8 +55,14 @@ flowchart TB
 | What it is for | Recording demonstrations | Closed-loop tests of the model |
 | Saved in | `<out-dir>/<split>` | `<out-dir>/<split>_policy` |
 
-The expert has been measured in simulation. The policy path is written and unit-tested, but there is
-no trained model yet, so it has never sorted a block.
+In a third mode, `dagger`, the policy drives and the expert only watches. The expert follows the
+commanded pose along its own path and reports the step it would take next. The recorder saves that
+step as the label, in `<out-dir>/<split>_dagger`. The idea is that the model sees its own mistakes
+together with the right correction. **This mode does not work yet**,
+see [Known limits](#known-limits).
+
+The expert has been measured in simulation. The policy has been trained on 301 varied
+recordings and sorted 26 of 32 blocks with the shield and 27 of 32 without.
 
 The expert always runs the same phases. Only the slip check can send it back, and only once:
 
@@ -153,8 +159,11 @@ Test: `test_hsv_probe_geometry.cpp`.
 
 - **`ProbeObservation.msg`**: what one side picture shows, in raw pixels.
 - **`DesiredAction.msg`**: one step from the policy.
-- **`ExecutorStatus.msg`**: full state of the arm, the shield and the touch decisions.
-- **`StartEpisode.srv`**: starts one episode.
+- **`ExecutorStatus.msg`**: full state of the arm, the shield and the touch decisions. It also has
+  the expert's undisturbed path (`q_ref_rad`) and what the arm feels: the force of
+  each finger (`finger_force_n`), the torque of each joint (`joint_torque_nm`) and the position
+  between the pads (`pad_xyz_m`).
+- **`StartEpisode.srv`**: starts one episode, with the block position and the seed for the variation.
 
 Test: `test_interfaces.py` checks that the message constants match the enums in `contracts.py`.
 
@@ -200,7 +209,7 @@ Shared config and learning, in `vh_vla/`:
   `preprocess_frames`, `preprocess_state`, `window_indices`, `cache_prompt_embeddings`,
   `load_embeddings`, `load_usable_episodes`, `split_by_episode`, `_compute_route_labels`,
   `_default_params_yaml`, `main`; `ActionTokenizer`: `encode`, `decode`, `bin_centers`,
-  `from_limits_file`, `save`, `load`, `to_dict`, `from_dict`; and `EpisodeWindowDataset`
+  `decode_logits`, `from_limits_files`, `save`, `load`, `to_dict`, `from_dict`; and `EpisodeWindowDataset`
 - **`ml/rt1_lite.py`**: the model. `RT1Lite` (`from_ml_spec`, `forward`, `forward_with_route`,
   `_pooled_last_frame`, `model_config`, `parameter_groups`), `FilmBackbone`, `TokenLearner`,
   `CausalSelfAttention`, `PreNormTransformerBlock`, `frame_causal_mask`, `expected_grip_force`,
@@ -511,10 +520,11 @@ before it.
 Every pose passes these checks before it is sent. The first is in `step_policy_arm`, the others in
 `project_arm_command`:
 
-1. A policy step is cut to 0.25 rad per joint (`max_policy_step`).
+1. A policy step is cut to 0.40 rad per joint (`max_policy_step`).
 2. With a policy, the command stays within 0.50 rad of the measured joints (`windup_guard`). Expert
    moves skip this limit, because one move covers a longer way.
-3. Joint limits come from the URDF.
+3. Joint limits come from the URDF, less a margin of 0.05 rad (`joint_limit_margin`). In Gazebo, a
+   joint that rests exactly on its limit can stick there.
 4. The fingertips stay at least 24 mm above the table (`workspace_floor_z`). The checked point is
    the middle of the pads' front edge. The pads are 29 mm high, so their lower edge can come to
    about 9.5 mm above the table. If a step would go lower, only the turn of the base is kept, and
@@ -545,11 +555,28 @@ turn to a bin, a release and the way back. Otherwise the episode fails with `POL
 - **An episode folder is complete or absent.** `frames/`, `steps.npz`, `meta.json` and `result.json`
   are written to a temporary folder and then renamed. The label of step *t* is the change of the
   joint command up to step *t + 1* and the force at step *t + 1*.
-- **Training uses only clean successes.** `load_usable_episodes` skips episodes that failed or have
-  a flag, such as a dropped picture.
-- **The model has a fixed shape.** Inputs are 6 pictures (3 x 224 x 224), 6 states (4 joints, 2
-  fingers, grip force) and one prompt vector (384). The output is 5 actions with 256 bins each: 4
-  joint steps and the grip force. The bin limits come from `action_limits.json`, which
+- **Varied recordings push the arm, but save the correction.** In the train split, the block moves by
+  up to 10 mm and is turned to face the arm, because the arm can't turn its gripper. The arm starts up to 0.10 rad off, and the expert is pushed off its path by small
+  random amounts (`disturb_*_max`). The saved arm label is the step that leads back to the clean
+  path, not the push. `--no-variation` turns this off, and the eval split never uses it.
+- **Expert recordings must be clean successes.** `load_usable_episodes` skips episodes that failed
+  or have a flag, such as a dropped picture. A `dagger` episode may fail, because its labels come from
+  the expert. A label is dropped if the expert judged the block wrong or the block was pushed more
+  than `label_block_shift_max` before the grasp.
+- **Every input has a similar size.** `preprocess_state` subtracts `state_center`, divides by
+  `state_scale` and cuts off at `state_clip`, so a joint error of 0.03 rad stays visible and a
+  jammed joint can't drown the rest. A model only works with the values it was trained with.
+- **Readings are four tokens per picture**, one each for joints, grip, joint torques and gripper
+  position (`state_groups`), next to the 8 picture tokens.
+- **Picture tokens carry their position.** `TokenLearner` adds the x and y position of the cells it
+  looked at.
+- **Joint steps are averages, the grip force is a choice.** `decode_logits` takes the mean over all
+  bins for the joints and the most likely bin for the force, which has clear levels.
+- **The model has a fixed shape.** Inputs are 6 pictures (3 x 224 x 224), 6 states and one prompt vector (384). A state has 16 values: 4 joints, 2 finger
+  positions, the commanded grip force, the measured force of each finger, the torque of each arm
+  joint and the x, y, z position between the pads. The latest state also goes
+  straight to the output layer. The output is 5 actions with 256 bins each: 4 joint steps and the
+  grip force. The bin limits come from `action_limits.json`, which
   `audit_dataset.py --write-limits` writes.
 
 ## Known limits
@@ -583,8 +610,15 @@ These are open. None of them is fixed yet.
 
 **Learning**
 
-- **No dataset and no trained model yet.** The model's speed and the whole policy loop are not
-  measured.
+- **The `dagger` labels are wrong after the grasp.** `shadow_move_done` waits until the policy
+  reaches the end of each move. The policy rarely stops there, so the expert falls behind: in 90 % of
+  the steps where the policy swung the block, the expert was still before the carry. Its labels then
+  ask to go back or to open. It also ends good runs as `BLOCK_RELEASED`. `audit_dataset.py` does not
+  notice either.
+- **The model sometimes grips too weakly.** It carried blocks with 3 to 4.5 N instead of 7 N in the
+  runs that failed, mostly heavy ones.
+- **The arm lags more in tests than in recordings.** When the next answer is due, it has finished
+  about 66 % of the last step, against 87 % in the recordings.
 
 **Project setup**
 

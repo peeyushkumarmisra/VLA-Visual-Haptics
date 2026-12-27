@@ -1,7 +1,7 @@
 # Visual-Haptics VLA
 
-> **Status:** ✅ Scripted expert finished and measured in simulation · 🚧 Learned model coded and
-> unit-tested, not trained yet
+> **Status:** ✅ Scripted expert and learned model finished and measured in simulation · 🚧 Not tried
+> on a real arm
 
 **Goal:** A small robot arm that feels if a block is soft or heavy, then sorts it by a written
 instruction.
@@ -33,10 +33,38 @@ also send unsafe commands, so it should never control the arm directly.
 
 ## Results
 
-Everything here is the **scripted expert in simulation**, on the evaluation blocks. There is no
-trained model or dataset in this repository yet, so there is no result for the learned model.
+Everything here was measured **in simulation**, on the evaluation blocks. The recordings and the
+trained models are too big for this repository, so only the code and the numbers are here.
 
-### Sorting
+### The learned model
+
+The model sees two cameras and the robot's own readings, gets a written instruction and drives the
+arm by itself. It was trained on 301 recordings of the expert and tested on 32 blocks it had never
+seen, moved by up to 10 mm. Every block was tried once with and once without the safety shield.
+
+| Model | Sorted, with shield | Sorted, without shield | Typical sideways miss at the grasp |
+|---|---|---|---|
+| Before 27 Dec: no picture positions, readings scaled too small | 13 of 32 | 15 of 32 | 6 to 8 mm |
+| **Now** | **26 of 32 (81 %)** | **27 of 32 (84 %)** | **2 to 3 mm** |
+
+| Block (now, both tests together) | Sorted |
+|---|---|
+| Light | 30 of 32 |
+| Heavy | 23 of 32 |
+
+How to read this:
+
+- **No block went into a wrong bin.** All 11 failures dropped the block or ran out of time.
+- **The grip force is the weak spot.** In the failed runs, the model carried the block with 3 to
+  4.5 N, or dropped to that on the way, where the expert uses 7 N.
+- **The shield did not change the success rate.** A difference of one block is chance. The shield is
+  there to stop unsafe commands, not to sort better.
+- **32 blocks are few.** The true success rate with the shield could be anywhere from about 65 to
+  91 % (95 % confidence).
+- **Four things changed together**, so the gain can't be split between them. They are listed in
+  [decision 007](docs/decisions/007-positions-and-corrections.md).
+
+### Sorting with the scripted expert
 
 With the values now in `params.yaml` (7 N grip and the contact slip setting), 8 heavy blocks were
 sorted in three runs each. **All 24 runs ended in the right bin**, and no block tilted more than
@@ -162,7 +190,7 @@ physics, and says why.
 | `regrasp_force` | `4.5` N | `5.0` | 4.22 up to below `heavy_carry_force` | Second grip after a slip. In the [small test](#when-the-block-is-not-centred), 5.5 made tilting worse |
 | `soft_carry_force` | `3.0` N | `2.5` | above 2.05, below `regrasp_force` | Gentler carry for soft, light blocks |
 | `soft_eps_threshold` | `0.06` | `0.04` | useful from 0.035 to 0.095 | Lower: more blocks count as soft. The range is calculated for the training blocks |
-| `slip_threshold` | `6.0` px | `4.0` | useful above 2.1 | Lower: more blocks count as heavy |
+| `slip_threshold` | `5.5` px | `4.0` | useful above 2.1 | Lower: more blocks count as heavy |
 | `swing_to_bin_duration` | `2.5` s | `4.0` | keep above 0, not checked | Slower swing. Did not cure the tipping |
 | `policy_action_timeout` | `10.0` s | `5.0` | above 0 | How long a silent policy may block an episode |
 
@@ -183,19 +211,19 @@ biggest risks first.
 | In the simulator | On a real arm | What it could do |
 |---|---|---|
 | Friction is always 0.8. This value is assumed, not measured | Depends on material, dust, wear and pressure | The weight test only works for friction of about 0.59 to 0.98. Outside that, light blocks slip or heavy ones don't. `params.yaml` accepts only 0.75 to 0.85, to keep a margin here and at the second grip |
-| The block always stands at exactly the same place | A few millimetres and degrees off | The block tilts while it is lifted. See the test below |
+| The block is moved by at most 10 mm and always faces the arm | A few centimetres off and at any angle | The block tilts while it is lifted. See the test below |
 | Rigid, flat pads that touch at points | Rubber that bends and touches over an area | A real pad [resists turning better](https://roam.me.columbia.edu/sites/default/files/content/papers/haptics07_contact.pdf), so tipping should be rarer |
 | Two fingers with perfect force control at 1 kHz | One motor moves both fingers through gears, with backlash and friction | 2 N at the motor is not 2 N at the pad. The force has to be calibrated |
 | Friction starts and slides with the same value | Often sticks first, then slides more easily | The first slip can be sudden and larger |
-| A little picture noise, constant light, exact cameras | Shadows, blur, reflections, cameras that move a little | A 6 px threshold can be crossed by camera noise alone |
+| A little picture noise, constant light, exact cameras | Shadows, blur, reflections, cameras that move a little | A 5.5 px threshold can be crossed by camera noise alone |
 | Blocks are perfect springs with 8 mm of travel | Foam and rubber react slowly and not evenly | The measured softness depends on squeeze time |
 | The arm follows its path almost perfectly | It bends and lags with 0.5 kg at the tip | OpenManipulator-X is [rated for 0.5 kg](https://emanual.robotis.com/docs/en/platform/openmanipulator_x/specification/), and training blocks go up to 0.55 kg |
 
 ### When the block is not centred
 
-The arena always puts the block at exactly the same spot, so "24 of 24" only holds for centred
-blocks. To see what happens otherwise, 16 heavy blocks were moved by up to 1 mm and turned by up to
-about 1° in a small, fast copy of the lift and swing:
+In the expert tests above, the block always stood at exactly the same spot, so "24 of 24" only holds
+for centred blocks. To see what happens otherwise, 16 heavy blocks were moved by up to 1 mm and
+turned by up to about 1° in a small, fast copy of the lift and swing:
 
 | Setting | Tilted more than 1° | Tilted more than 10° | Largest tilt |
 |---|---|---|---|
@@ -219,10 +247,13 @@ Before trying this on a real arm:
 
 ## Not proven yet
 
-- **The learned model.** The code is there and unit-tested, but it still has to be trained and
-  tested in closed loop.
-- **Blocks that are not centred.** They still tilt during the lift, and this was only tested in the
-  small copy, not in the full arena.
+- **Learning from its own mistakes.** In `dagger` mode the model drives and the expert writes down
+  the right next step. In the first try, the expert fell behind the model and told it to go back
+  while it was already carrying the block. A model trained on those labels sorted only 3 of 32
+  blocks, so this mode must be repaired before it is used again.
+- **Holding heavy blocks.** The model sometimes picks a grip that is too weak for the swing.
+- **Blocks that are not centred.** They tilt during the lift in the small copy. In the full arena the
+  learned model was tested with moved blocks, but the tilt was not measured there.
 - **A block that turns but stays in the grip** is not noticed. `GRIP_LOST` only sees a block that
   leaves the fingers.
 - **Few different blocks.** The final setting was tested on 8 heavy blocks, three times each. That
@@ -246,8 +277,11 @@ Before trying this on a real arm:
 - [x] Step 11: Model, action tokens and physics loss
 - [x] Step 12: Code for training on 4 GB, ONNX export and the closed-loop policy client
 - [x] Expert measured in Gazebo, heavy blocks no longer tip in the test runs
-- [ ] Record the dataset and train the model
-- [ ] Closed-loop tests of the trained model, with and without the shield
+- [x] Record 301 varied episodes and train the first model on them
+- [x] First closed-loop tests with and without the shield: 13 and 15 of 32 blocks
+- [x] Second model with picture positions and scaled readings: 26 and 27 of 32 blocks
+- [ ] Stronger grip for heavy blocks
+- [ ] Repair the `dagger` mode
 
 ## Tech stack
 
@@ -282,21 +316,23 @@ ros2 run vh_vla arena_supervisor.py --mode expert --split eval --episodes-per-ce
 Record the training data, then train and export the model:
 
 ```bash
-ros2 run vh_vla arena_supervisor.py --mode expert --split train --out-dir /workspace/data
-ros2 run vh_vla audit_dataset.py --split-dir /workspace/data/train --write-limits
+ros2 run vh_vla arena_supervisor.py --mode expert --split train --out-dir /workspace/data/varied
+ros2 run vh_vla audit_dataset.py --split-dir /workspace/data/varied/train --write-limits
 python3 -m vh_vla.ml.tokenizer_and_data              # prompt embeddings
-python3 -m vh_vla.ml.train --run-name first_run
-python3 -m vh_vla.ml.export_onnx --run-dir /workspace/data/runs/first_run
+python3 -m vh_vla.ml.train --train-dir /workspace/data/varied/train --run-name position_run
+python3 -m vh_vla.ml.export_onnx --run-dir /workspace/data/runs/position_run
 ```
 
 Test the model. The policy client keeps running, so it needs its own terminal:
 
 ```bash
 # terminal 2
-ros2 run vh_vla onnx_policy_client.py --run-dir /workspace/data/runs/first_run
+ros2 run vh_vla onnx_policy_client.py --run-dir /workspace/data/runs/position_run
 # terminal 3
-ros2 run vh_vla arena_supervisor.py --mode policy --split eval --out-dir /workspace/data
+ros2 run vh_vla arena_supervisor.py --mode policy --split eval --episodes-per-cell 2 \
+    --out-dir /workspace/data/position_run
 ```
 
-The results above were measured outside this Docker image, with ROS 2 Jazzy, Gazebo Harmonic and
-software rendering, at 0.5 to 0.95 × real time.
+The scripted expert was measured outside this Docker image, with ROS 2 Jazzy, Gazebo Harmonic and
+software rendering, at 0.5 to 0.95 × real time. The learned model was trained and tested inside the
+image, on a GTX 1650 with 4 GB.
