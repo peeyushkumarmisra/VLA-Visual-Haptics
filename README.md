@@ -44,7 +44,7 @@ something unsafe, so every arm step and every squeeze passes a C++ safety shield
 
 ## Engineering decisions
 
-**Fix the inputs before growing the network.** My first model understood the task but closed beside
+**Fix the inputs before growing the network.** My earlier model understood the task but closed beside
 the block. Measurements cleared the labels, the arm and the timing, which left the inputs. I gave
 each picture token its position and rescaled the robot readings
 ([decision 007](docs/decisions/007-positions-as-network-inputs.md)):
