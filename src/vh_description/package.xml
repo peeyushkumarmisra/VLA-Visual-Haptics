@@ -5,9 +5,9 @@
 <package format="3">
     <!-- Package -->
     <name>vh_description</name>
-    <version>0.1.0</version>
+    <version>1.0.0</version>
     <description>Modular URDF and SDF Xacro descriptions for Visual-Haptics VLA</description>
-    <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+    <maintainer email="102657436+peeyushkumarmisra@users.noreply.github.com">Piyush Mishra</maintainer>
     <license>MIT</license>
 
     <!-- Build tool -->

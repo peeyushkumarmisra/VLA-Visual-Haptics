@@ -5,12 +5,12 @@
 <package format="3">
     <!-- Package -->
     <name>vh_control</name>
-    <version>0.1.0</version>
+    <version>1.0.0</version>
     <description>
         Modern C++17 real-time control, kinematics, Simplex safety shield, 1 kHz gripper plugin and
         50 Hz unified executor node.
     </description>
-    <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+    <maintainer email="102657436+peeyushkumarmisra@users.noreply.github.com">Piyush Mishra</maintainer>
     <license>MIT</license>
 
     <!-- Build tool -->

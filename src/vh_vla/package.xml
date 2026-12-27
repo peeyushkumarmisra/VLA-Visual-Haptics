@@ -5,12 +5,12 @@
 <package format="3">
     <!-- Package -->
     <name>vh_vla</name>
-    <version>0.1.0</version>
+    <version>1.0.0</version>
     <description>
         Physics-informed RT-1 Lite VLA training, ONNX inference, Gazebo arena bringup and
         atomic episode supervision.
     </description>
-    <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
+    <maintainer email="102657436+peeyushkumarmisra@users.noreply.github.com">Piyush Mishra</maintainer>
     <license>MIT</license>
 
     <!-- Build tools -->
