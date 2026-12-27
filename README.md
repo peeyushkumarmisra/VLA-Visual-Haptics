@@ -1,7 +1,10 @@
 # Visual-Haptics VLA
 
 A vision-language-action (VLA) model that handles an object to sense how soft and heavy it is, then
-sorts it from a written instruction. It needs cameras only, no tactile sensor.
+sorts it from a written instruction. It uses two cameras and the arm's own joint
+and force readings, with no tactile sensor. On blocks it had never seen, it sorts 81% correctly.
+
+Built by Piyush Mishra. Building robots? [Message me on LinkedIn](https://www.linkedin.com/in/pkm29).
 
 ![ROS 2 Jazzy](https://img.shields.io/badge/ROS_2-Jazzy-14432F) ![Gazebo Harmonic](https://img.shields.io/badge/Gazebo-Harmonic-14432F) ![C++17](https://img.shields.io/badge/C%2B%2B-17-B5532A) ![PyTorch 2.5](https://img.shields.io/badge/PyTorch-2.5-B5532A) [![MIT licence](https://img.shields.io/badge/licence-MIT-E3B94A)](LICENSE)
 
@@ -14,7 +17,7 @@ sorts it from a written instruction. It needs cameras only, no tactile sensor.
 ## Results (Gazebo)
 
 - **81% success on 32 blocks it had never seen** (26 of 32), and **zero drops in a wrong bin**
-- **Twice the success rate of my first model** (13 of 32), after I redesigned its inputs
+- **Twice the success rate of my earlier model** (13 of 32), after I redesigned its inputs
 - Grasp error down from between 6 and 8 mm to between 2 and 3 mm
 - Runs at 5 commands a second, with the model answering in 18 ms or less in 95% of steps
 - Trained and tested on a 4 GB GTX 1650
