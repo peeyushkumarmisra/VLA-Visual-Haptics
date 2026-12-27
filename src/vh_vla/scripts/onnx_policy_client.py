@@ -32,7 +32,6 @@ from vh_vla.ml.tokenizer_and_data import (
 from vh_interfaces.msg import DesiredAction, ExecutorStatus
 
 NS_TO_SEC = 1.0e-9
-DRIVEN_MODES = (ExecutorStatus.MODE_POLICY, ExecutorStatus.MODE_DAGGER)
 PROMPT_ID_TO_NAME = {int(pid): pid.name for pid in PromptId}
 
 
@@ -98,7 +97,7 @@ class OnnxPolicyClientNode(Node):
         )
         self.session = create_ort_session(onnx_path, providers=providers)
         self.tokenizer = ActionTokenizer.load(run_dir / "tokenizer.json")
-        self.embeddings = load_embeddings(Path(args.embeddings), whiten=True)
+        self.embeddings = load_embeddings(Path(args.embeddings))
 
         num_frames = self.cfg.ml.num_frames
         self.lock = threading.Lock()
@@ -150,7 +149,7 @@ class OnnxPolicyClientNode(Node):
 
     def _on_policy_tick(self) -> None:
         """
-        Purpose:    Executes one 5 Hz ONNX inference pass in a policy-driven mode + PHASE_APPROACH,
+        Purpose:    Executes one 5 Hz ONNX inference pass in MODE_POLICY + PHASE_APPROACH,
                     decodes the action and publishes an episode-tagged DesiredAction.
         Input:      None.
         Output:     None.
@@ -162,7 +161,7 @@ class OnnxPolicyClientNode(Node):
             img = self.latest_canvas
         if st is None or img is None:
             return
-        if st.mode not in DRIVEN_MODES or st.phase != ExecutorStatus.PHASE_APPROACH:
+        if st.mode != ExecutorStatus.MODE_POLICY or st.phase != ExecutorStatus.PHASE_APPROACH:
             return
 
         now = self.get_clock().now()

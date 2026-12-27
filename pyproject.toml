@@ -19,7 +19,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "N", "PLR2004"] # :ST:
 split-on-trailing-comma = false # :ST:
 
 [tool.pytest.ini_options] # :ST:
-testpaths = ["tests"] # :ST:
+testpaths = ["src"] # :SP:
 # tag GPU-only tests with @pytest.mark.gpu; CI on GitHub has no GPU and skips them
 markers = ["gpu: needs the GTX 1650"] # :ST:
 # --- Project additions ---

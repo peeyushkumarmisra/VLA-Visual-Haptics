@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <utility>
 
 namespace vh_control::core {
@@ -138,7 +137,6 @@ bool HapticTracker::can_latch_sample(const RawProbeSample& sample) const {
 
 void HapticTracker::latch_from_sample(const RawProbeSample& sample) {
     LatchedReference ref;
-    ref.stamp_s = sample.stamp_s;
     ref.w0_px = sample.d_px;
     ref.dy0_px = sample.block_cy_px - sample.fingers_cy_px;
     ref.left_marker_area_px = sample.left_marker_area_px;
@@ -155,31 +153,10 @@ void HapticTracker::update_observation(const RawProbeSample& sample, bool allow_
     }
 }
 
-bool HapticTracker::try_latch(double now_s) {
-    // CONTRACT
-    require_finite(now_s, "now_s");
-    if (reference_.has_value()) {
-        return true;
-    }
-    if (!latest_sample_.has_value()) {
-        return false;
-    }
-    const double age_s = now_s - latest_sample_->stamp_s;
-    if (age_s < -kStampEpsS || age_s > cfg_.metrics_max_age) {
-        return false;
-    }
-    if (!can_latch_sample(*latest_sample_)) {
-        return false;
-    }
-    latch_from_sample(*latest_sample_);
-    return true;
-}
-
 HapticSnapshot HapticTracker::evaluate(double now_s) const {
     // CONTRACT
     require_finite(now_s, "now_s");
     HapticSnapshot snap;
-    snap.is_settled = settled_since_s_.has_value();
     snap.reference_latched = reference_.has_value();
     snap.grip_lost =
         last_joint_stamp_s_.has_value() && is_grip_lost(last_fingers_, last_applied_force_n_);
@@ -188,15 +165,13 @@ HapticSnapshot HapticTracker::evaluate(double now_s) const {
     }
 
     if (!latest_sample_.has_value()) {
-        snap.age_s = std::numeric_limits<double>::infinity();
         return snap;
     }
 
-    snap.has_observation = true;
     snap.d_px = latest_sample_->d_px;
-    snap.age_s = std::max(0.0, now_s - latest_sample_->stamp_s);
+    const double age_s = std::max(0.0, now_s - latest_sample_->stamp_s);
     snap.topic_fresh =
-        (now_s + kStampEpsS >= latest_sample_->stamp_s) && (snap.age_s <= cfg_.metrics_max_age);
+        (now_s + kStampEpsS >= latest_sample_->stamp_s) && (age_s <= cfg_.metrics_max_age);
     snap.effective_status = latest_sample_->status;
 
     if (snap.effective_status == ProbeStatus::kValid) {

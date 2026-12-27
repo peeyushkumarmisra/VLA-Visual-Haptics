@@ -3,7 +3,6 @@
 # --- Constants: who drives the arm ---
 uint8 MODE_EXPERT           = 0
 uint8 MODE_POLICY           = 1
-uint8 MODE_DAGGER           = 2 # policy drives, expert labels
 
 # --- Constants: episode phase ---
 uint8 PHASE_IDLE            = 0
@@ -45,10 +44,8 @@ string step_label
 string failure_code
 
 # --- Arm ---
-float64[4] q_ref_rad # clean expert pose, training labels steer toward it; policy: = q_cmd_rad;
-                     # DAgger: closest point on the clean path
-float64[4] q_cmd_rad # safe command that is executed, disturbed in varied recordings;
-                     # DAgger: commanded pose at this moment, between two policy steps
+float64[4] q_ref_rad # clean expert pose, training labels steer toward it; policy: = q_cmd_rad
+float64[4] q_cmd_rad # safe command that is executed, disturbed in varied recordings
 float64[4] q_measured_rad
 float64[4] joint_torque_nm # measured on joints 1 to 4
 float64[3] pad_xyz_m # point between the finger pads, from the measured joints
@@ -65,12 +62,6 @@ bool grip_lost
 float64 requested_force_n
 float64 safe_force_n # after the shield
 uint8 shield_rule
-
-# --- Expert label, only in MODE_DAGGER ---
-bool label_valid # false: do not train on this state
-uint8 shadow_phase # phase the expert would be in, phase itself stays PHASE_APPROACH
-float64[4] q_label_rad # pose the expert wants one policy period ahead
-float64 force_label_n # grip force the expert wants
 
 # --- Touch and vision ---
 uint8 probe_status # same as ProbeStatus

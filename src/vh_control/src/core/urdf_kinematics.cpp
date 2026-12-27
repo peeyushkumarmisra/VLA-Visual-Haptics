@@ -16,7 +16,6 @@
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
-#include <limits>
 #include <queue>
 #include <sstream>
 
@@ -320,7 +319,6 @@ UrdfKinematics UrdfKinematics::from_urdf_xml(std::string_view urdf_xml,
         bfs.pop();
         const int my_idx = static_cast<int>(kin.nodes_.size());
         CompiledNode node;
-        node.link_name = link->name;
         node.parent_index = parent_idx;
         if (parent_idx >= 0) {
             node.chain_from_root = kin.nodes_[static_cast<std::size_t>(parent_idx)].chain_from_root;
@@ -328,7 +326,6 @@ UrdfKinematics UrdfKinematics::from_urdf_xml(std::string_view urdf_xml,
         node.chain_from_root.push_back(my_idx);
         if (link->parent_joint != nullptr) {
             const urdf::Joint& pj = *(link->parent_joint);
-            node.joint_name = pj.name;
             node.origin_transform = urdf_pose_to_isometry(pj.parent_to_joint_origin_transform);
             const auto [kind, axis_local] = parse_joint_kind_and_axis(pj);
             node.kind = kind;
@@ -342,7 +339,7 @@ UrdfKinematics UrdfKinematics::from_urdf_xml(std::string_view urdf_xml,
                     parse_active_joint_limit(pj, node.kind);
             }
         }
-        kin.link_to_id_[node.link_name] = my_idx;
+        kin.link_to_id_[link->name] = my_idx;
         kin.nodes_.push_back(std::move(node));
         for (const auto& child : link->child_links) {
             bfs.emplace(child, my_idx);

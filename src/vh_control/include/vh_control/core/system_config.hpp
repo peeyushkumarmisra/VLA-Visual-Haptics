@@ -25,11 +25,9 @@ namespace vh_control::core {
  */
 // TYPED
 struct PromptRuleSpec {
-    PromptId prompt_id{PromptId::kStiff0};
     SortingAxis axis{SortingAxis::kStiffness};
     std::string special_class_name;
     BinId special_bin{BinId::kBlue};
-    std::string text;
 
     /**
      * Purpose:    The one rule for "which bin is correct?".
@@ -89,11 +87,16 @@ struct ExpertSpec {
     double policy_action_timeout{0.0};
     double policy_home_time{0.0};
     double policy_done_tol{0.0};
+    double policy_route_yaw_fraction{0.0};
+    double policy_center_yaw_scale{0.0};
+    int policy_retreat_rise_idx{0};
     double home_jitter_max{0.0};
     double disturb_approach_max{0.0};
     double disturb_grasp_max{0.0};
     double disturb_carry_max{0.0};
     double disturb_settle_time{0.0};
+    double disturb_rise_fraction{0.0};
+    double path_sample_time{0.0};
     int max_regrasps{0};
     int max_fsm_transitions_per_tick{0};
     int retreat_rise_steps{0};
@@ -144,7 +147,6 @@ struct SystemConfig {
     int arm_dof{0};
     int finger_dof{0};
     int spatial_xy_dim{0};
-    int spatial_xyz_dim{0};
     double light_hold_margin{0.0};
     double heavy_slip_margin{0.0};
     double regrasp_hold_margin{0.0};
@@ -181,6 +183,7 @@ struct SystemConfig {
     double joint_limit_margin{0.0};
     double workspace_floor_z{0.0};
     double floor_near_table_margin{0.0};
+    double path_windup_guard{0.0};
     double carry_z{0.0};
     double carry_yaw{0.0};
     JointAngles pose_home{0.0, 0.0, 0.0, 0.0};

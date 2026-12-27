@@ -182,33 +182,6 @@ class SimplexShield {
      */
     [[nodiscard]] bool soft_seen() const noexcept { return soft_seen_; }
 
-    /**
-     * Purpose:    Reports whether Coulomb gravitational slip was observed in this episode.
-     * Input:      None.
-     * Output:     bool.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    None.
-     */
-    [[nodiscard]] bool slip_seen() const noexcept { return slip_seen_; }
-
-    /**
-     * Purpose:    Reports whether the regrasp force floor is currently latched.
-     * Input:      None.
-     * Output:     bool.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    None.
-     */
-    [[nodiscard]] bool slip_latched() const noexcept { return slip_latched_; }
-
-    /**
-     * Purpose:    Returns the count of distinct slip-triggered regrasp latch events.
-     * Input:      None.
-     * Output:     uint8_t.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    None.
-     */
-    [[nodiscard]] std::uint8_t regrasp_count() const noexcept { return regrasp_count_; }
-
   private:
     /**
      * Purpose:    Updates soft_seen_, slip_seen_, slip_latched_, cooldown and pre-latch dwell.

@@ -231,8 +231,7 @@ void run_expert_episode(std::uint32_t ep, const SystemConfig& cfg, const UrdfKin
     MockPlant plant(cfg, kin, block, kExpertPlantSeedOffset + ep);
     tracker.reset();
     shield.reset(plant.q_measured());
-    expert.start_episode(ep + 1U, prompt, plant.q_measured(), 0.0, variation.block_xy_m,
-                         variation.seed);
+    expert.start_episode(prompt, plant.q_measured(), 0.0, variation.block_xy_m, variation.seed);
 
     JointAngles prev_5hz_q_cmd = shield.q_cmd();
     double max_5hz_dq_step = 0.0;
@@ -478,11 +477,12 @@ TEST(ExpertAndFuzzTest, ArmMoveDisturbanceFadesInAndIsGoneAfterSettling) {
                        {0.0, 0.0, 0.0, 0.0},
                        {push, -push, push, -push},
                        cfg.expert.pregrasp_duration,
-                       cfg.expert.disturb_settle_time};
+                       cfg.expert.disturb_settle_time,
+                       cfg.expert.disturb_rise_fraction * cfg.expert.pregrasp_duration};
     const double total_s = move.duration_s + move.settle_s;
     const double half_s = kHalf * move.duration_s;
     const double blend = kHalf * kHalf * (kCubicC1 - (kCubicC2 * kHalf));
-    const auto path = move.sample_path();
+    const auto path = move.sample_path(cfg.expert.path_sample_time);
 
     EXPECT_NEAR(path.back().time_from_start_s, total_s, kTightTol);
     for (std::size_t j = 0; j < kArmDof; ++j) {
@@ -512,7 +512,7 @@ TEST(ExpertAndFuzzTest, SeedFixesTheVariationAndGraspFollowsTheBlock) {
     const PlanarXY& nominal_xy = cfg.expert.pedestal_xy;
     const auto start = [&](std::uint32_t seed, const PlanarXY& block_xy_m) {
         ExpertFsm expert(cfg, kin);
-        expert.start_episode(1U, PromptId::kMass0, cfg.pose_home, 0.0, block_xy_m, seed);
+        expert.start_episode(PromptId::kMass0, cfg.pose_home, 0.0, block_xy_m, seed);
         return expert.waypoints();
     };
     const auto nominal = start(0U, nominal_xy);
@@ -539,7 +539,7 @@ TEST(ExpertAndFuzzTest, SeedFixesTheVariationAndGraspFollowsTheBlock) {
     EXPECT_EQ(moved.place_low_blue, nominal.place_low_blue);
 
     ExpertFsm expert(cfg, kin);
-    EXPECT_THROW(expert.start_episode(1U, PromptId::kMass0, cfg.pose_home, 0.0, {0.0, 0.0}, 0U),
+    EXPECT_THROW(expert.start_episode(PromptId::kMass0, cfg.pose_home, 0.0, {0.0, 0.0}, 0U),
                  ContractViolationError);
     EXPECT_TRUE(expert.is_resting());
 }
@@ -563,8 +563,7 @@ TEST(ExpertAndFuzzTest, ExpertFailsWithGripLostWhenBlockSlipsOutDuringCarry) {
     const FingerPair empty_grip{cfg.finger_limits[0], cfg.finger_limits[0]};
 
     shield.reset(plant.q_measured());
-    expert.start_episode(1U, PromptId::kStiff0, plant.q_measured(), 0.0, cfg.expert.pedestal_xy,
-                         0U);
+    expert.start_episode(PromptId::kStiff0, plant.q_measured(), 0.0, cfg.expert.pedestal_xy, 0U);
     bool reached_carry = false;
     for (int tick = 0; tick < kMaxExpertTicks && !expert.is_resting(); ++tick) {
         const double now_s = static_cast<double>(tick) * dt_s;

@@ -21,16 +21,9 @@ namespace vh_control::core {
 namespace {
 
 constexpr double kMinDurationEpsS = 1.0e-9;
-constexpr double kHalf = 0.5;
 constexpr double kHermiteCubicC1 = 3.0;
 constexpr double kHermiteCubicC2 = 2.0;
 constexpr double kHermiteRateScale = 6.0;
-constexpr double kDisturbRiseFraction = 0.25;
-constexpr double kPathSampleS = 0.1;
-constexpr double kInverseBlendScale = 3.0;
-constexpr double kPathEndTolRad = 0.01;
-constexpr double kShadowForceTolN = 0.25;
-constexpr std::string_view kLowerLabel = "lower_into_bin";
 
 /**
  * Purpose:    Joins string parts into one pre-sized string without chained reallocations.
@@ -134,23 +127,7 @@ JointAngles ArmMove::clean_pose(double elapsed_s) const {
     return out;
 }
 
-double ArmMove::closest_time(const JointAngles& q) const {
-    double along = 0.0;
-    double length_sq = 0.0;
-    for (std::size_t j = 0; j < kArmDof; ++j) {
-        const double span = goal[j] - start[j];
-        along += span * (q[j] - start[j]);
-        length_sq += span * span;
-    }
-    if (length_sq <= kMinDurationEpsS) {
-        return duration_s;
-    }
-    const double s = std::clamp(along / length_sq, 0.0, 1.0);
-    return duration_s * (kHalf - std::sin(std::asin(1.0 - (2.0 * s)) / kInverseBlendScale));
-}
-
 TrajectoryWaypoint ArmMove::executed_state(double elapsed_s) const {
-    const double rise_s = kDisturbRiseFraction * duration_s;
     const double after_s = elapsed_s - duration_s;
     const bool settling = after_s > 0.0;
     const double weight =
@@ -169,14 +146,16 @@ TrajectoryWaypoint ArmMove::executed_state(double elapsed_s) const {
     return out;
 }
 
-std::vector<TrajectoryWaypoint> ArmMove::sample_path() const {
+std::vector<TrajectoryWaypoint> ArmMove::sample_path(double sample_s) const {
+    // CONTRACT
+    invariant(sample_s > 0.0, "sample_path needs a positive sample_s");
     const double total_s = duration_s + settle_s;
     const auto spans = std::max<std::size_t>(
-        1U, static_cast<std::size_t>(std::ceil((total_s / kPathSampleS) - kMinDurationEpsS)));
+        1U, static_cast<std::size_t>(std::ceil((total_s / sample_s) - kMinDurationEpsS)));
     std::vector<TrajectoryWaypoint> path;
     path.reserve(spans + 1U);
     for (std::size_t idx = 0; idx < spans; ++idx) {
-        path.push_back(executed_state(static_cast<double>(idx) * kPathSampleS));
+        path.push_back(executed_state(static_cast<double>(idx) * sample_s));
     }
     path.push_back(executed_state(total_s));
     return path;
@@ -273,66 +252,15 @@ JointAngles ExpertFsm::draw_offsets(double max_rad) {
 void ExpertFsm::begin_move(const JointAngles& start, const JointAngles& goal, double duration_s,
                            double disturb_max_rad, double now_s) {
     const bool disturbed = variation_seed_ != 0U && disturb_max_rad > 0.0;
-    move_ = ArmMove{start, goal, draw_offsets(disturb_max_rad), duration_s,
-                    disturbed ? cfg_.expert.disturb_settle_time : 0.0};
+    move_ = ArmMove{start,
+                    goal,
+                    draw_offsets(disturb_max_rad),
+                    duration_s,
+                    disturbed ? cfg_.expert.disturb_settle_time : 0.0,
+                    cfg_.expert.disturb_rise_fraction * duration_s};
     move_start_s_ = now_s;
     move_interpolating_ = true;
     tick_emit_traj_ = true;
-    progress_s_ = 0.0;
-    path_end_since_s_.reset();
-}
-
-double ExpertFsm::move_time_s(double now_s) const {
-    return shadow_ ? progress_s_ : now_s - move_start_s_;
-}
-
-bool ExpertFsm::shadow_move_done(double relax_s, bool must_reach) {
-    progress_s_ = std::max(progress_s_, move_.closest_time(shadow_input_.q_cmd));
-    if (max_joint_error(move_.clean_pose(progress_s_), move_.goal) > kPathEndTolRad) {
-        return false;
-    }
-    if (!path_end_since_s_.has_value()) {
-        path_end_since_s_ = latest_now_s_;
-    }
-    const bool reached = max_joint_error(latest_q_measured_, move_.goal) < joint_tolerance_rad_;
-    const bool relaxed = !must_reach && (latest_now_s_ - *path_end_since_s_) >= relax_s;
-    if (!reached && !relaxed) {
-        return false;
-    }
-    progress_s_ = move_.duration_s;
-    return true;
-}
-
-bool ExpertFsm::shadow_force_met() const {
-    const double wanted = requested_force_n_;
-    const double applied = shadow_input_.applied_force_n;
-    if (wanted < 0.0) {
-        return applied < 0.0;
-    }
-    const bool capped_by_shield =
-        wanted > cfg_.probe_force &&
-        std::abs(shadow_input_.requested_force_n - wanted) <= kShadowForceTolN;
-    return capped_by_shield || std::abs(applied - wanted) <= kShadowForceTolN;
-}
-
-std::string ExpertFsm::shadow_loss_code() const {
-    const bool lifting = monitoring_slip_ && !slip_detected_in_lift_;
-    const bool holding = lifting || phase_ == EpisodePhase::kCarryToBin;
-    if ((holding || phase_ == EpisodePhase::kPinchProbe || phase_ == EpisodePhase::kMicroLift) &&
-        latest_haptic_.grip_lost) {
-        return "GRIP_LOST";
-    }
-    if (holding && shadow_input_.applied_force_n < 0.0) {
-        return "BLOCK_RELEASED";
-    }
-    return "";
-}
-
-bool ExpertFsm::opening_would_drop_block() const {
-    return phase_ == EpisodePhase::kMicroLift && requested_force_n_ < 0.0 &&
-           shadow_input_.applied_force_n > 0.0 &&
-           max_joint_error(shadow_input_.q_cmd, wp_.grasp) >
-               max_joint_error(wp_.lift, wp_.grasp) + joint_tolerance_rad_;
 }
 
 bool ExpertFsm::is_resting() const noexcept {
@@ -348,8 +276,7 @@ double ExpertFsm::max_joint_error(const JointAngles& a, const JointAngles& b) {
     return worst;
 }
 
-void ExpertFsm::start_episode(std::uint32_t episode_id, PromptId prompt_id,
-                              const JointAngles& q_measured, double now_s,
+void ExpertFsm::start_episode(PromptId prompt_id, const JointAngles& q_measured, double now_s,
                               const PlanarXY& block_xy_m, std::uint32_t variation_seed) {
     // NEGATIVE SPACE
     invariant(is_resting(), "Cannot start ExpertFsm episode while already active");
@@ -367,8 +294,6 @@ void ExpertFsm::start_episode(std::uint32_t episode_id, PromptId prompt_id,
         wp_.home[j] += home_offset[j];
     }
 
-    shadow_ = false;
-    episode_id_ = episode_id;
     prompt_id_ = prompt_id;
     failure_code_.clear();
     current_label_.clear();
@@ -382,7 +307,6 @@ void ExpertFsm::start_episode(std::uint32_t episode_id, PromptId prompt_id,
     requested_force_n_ = cfg_.open_force;
 
     eps_samples_.clear();
-    eps_at_decision_ = 0.0;
     monitoring_slip_ = false;
     slip_detected_in_lift_ = false;
     regrasp_count_ = 0;
@@ -391,22 +315,6 @@ void ExpertFsm::start_episode(std::uint32_t episode_id, PromptId prompt_id,
     decided_bin_ = BinId::kUnknown;
 
     enter_phase(EpisodePhase::kHoming);
-}
-
-void ExpertFsm::begin_shadow(const JointAngles& q_start, double now_s) {
-    // NEGATIVE SPACE
-    invariant(phase_ == EpisodePhase::kHoming, "begin_shadow needs a just started episode");
-    require_joint_angles(q_start, "q_start");
-    require_finite(now_s, "now_s");
-    shadow_ = true;
-    begin_move(q_start, q_start, 0.0, 0.0, now_s);
-    enter_phase(EpisodePhase::kApproach);
-}
-
-void ExpertFsm::stop() noexcept {
-    phase_ = EpisodePhase::kIdle;
-    steps_.clear();
-    step_active_ = false;
 }
 
 ExpertFsm::StepAction ExpertFsm::make_arm_step(const std::string& label, const JointAngles& goal,
@@ -421,7 +329,7 @@ ExpertFsm::StepAction ExpertFsm::make_arm_step(const std::string& label, const J
                      (disturb_max_rad > 0.0 ? exp.disturb_settle_time : 0.0);
     step.on_start = [this, goal, duration_s, disturb_max_rad](double now_s) {
         const JointAngles start =
-            move_interpolating_ ? move_.clean_pose(move_time_s(now_s)) : latest_q_measured_;
+            move_interpolating_ ? move_.clean_pose(now_s - move_start_s_) : latest_q_measured_;
         begin_move(start, goal, duration_s, disturb_max_rad, now_s);
     };
     step.on_tick = [this, goal, relax_s, abort_on_slip, must_reach](double elapsed_s) {
@@ -429,9 +337,6 @@ ExpertFsm::StepAction ExpertFsm::make_arm_step(const std::string& label, const J
             move_.goal = latest_q_measured_;
             move_interpolating_ = false;
             return true;
-        }
-        if (shadow_) {
-            return shadow_move_done(relax_s, must_reach);
         }
         const double settled_s = move_.duration_s + move_.settle_s;
         if (!must_reach && elapsed_s >= (settled_s + relax_s)) {
@@ -448,7 +353,7 @@ ExpertFsm::StepAction ExpertFsm::make_grip_step(const std::string& label, double
     step.label = label;
     step.timeout_s = cfg_.expert.grip_step_timeout;
     step.on_start = [this, force_n](double) { requested_force_n_ = force_n; };
-    step.on_tick = [this](double) { return !shadow_ || shadow_force_met(); };
+    step.on_tick = [](double) { return true; };
     return step;
 }
 
@@ -459,10 +364,6 @@ ExpertFsm::StepAction ExpertFsm::make_wait_step(const std::string& label, double
     step.label = label;
     step.timeout_s = scaled_s + cfg_.expert.wait_timeout_offset;
     step.on_tick = [this, scaled_s, abort_on_slip](double elapsed_s) {
-        if (shadow_ && !shadow_force_met() && !slip_detected_in_lift_) {
-            step_start_s_ = latest_now_s_;
-            return false;
-        }
         return (abort_on_slip && slip_detected_in_lift_) || (elapsed_s >= scaled_s);
     };
     return step;
@@ -489,11 +390,6 @@ ExpertFsm::StepAction ExpertFsm::make_measure_stiffness_step() {
     step.timeout_s = exp.probe_timeout_base + motion_time_scale_;
     step.on_start = [this](double) { eps_samples_.clear(); };
     step.on_tick = [this, min_window_s, min_samples](double elapsed_s) {
-        if (shadow_ && !shadow_force_met()) {
-            step_start_s_ = latest_now_s_;
-            eps_samples_.clear();
-            return false;
-        }
         if (latest_haptic_.fresh_valid && latest_haptic_.reference_latched) {
             eps_samples_.push_back(latest_haptic_.eps_vis);
         }
@@ -501,9 +397,9 @@ ExpertFsm::StepAction ExpertFsm::make_measure_stiffness_step() {
             return false;
         }
         const double sum = std::accumulate(eps_samples_.begin(), eps_samples_.end(), 0.0);
-        eps_at_decision_ = sum / static_cast<double>(eps_samples_.size());
-        decided_stiffness_ = (eps_at_decision_ >= cfg_.soft_eps_threshold) ? StiffnessClass::kSoft
-                                                                           : StiffnessClass::kStiff;
+        const double eps_mean = sum / static_cast<double>(eps_samples_.size());
+        decided_stiffness_ =
+            (eps_mean >= cfg_.soft_eps_threshold) ? StiffnessClass::kSoft : StiffnessClass::kStiff;
         return true;
     };
     return step;
@@ -544,15 +440,9 @@ void ExpertFsm::queue_micro_lift_steps() {
         re_open.on_start = [this](double) {
             monitoring_slip_ = false;
             requested_force_n_ = cfg_.open_force;
-            tick_clear_ref_ = !shadow_;
+            tick_clear_ref_ = true;
         };
-        re_open.on_tick = [this](double) {
-            if (!shadow_) {
-                return true;
-            }
-            tick_clear_ref_ = shadow_force_met();
-            return tick_clear_ref_;
-        };
+        re_open.on_tick = [](double) { return true; };
         steps_.push_back(std::move(re_open));
         steps_.push_back(make_wait_step("wait_open", exp.open_wait));
         steps_.push_back(make_arm_step("regrasp_descend", wp_.grasp, exp.regrasp_descend_duration));
@@ -595,7 +485,7 @@ void ExpertFsm::queue_carry_steps() {
                                    to_blue ? wp_.place_high_blue : wp_.place_high_red,
                                    exp.swing_to_bin_duration, exp.disturb_carry_max));
     steps_.push_back(
-        make_arm_step(std::string(kLowerLabel), to_blue ? wp_.place_low_blue : wp_.place_low_red,
+        make_arm_step("lower_into_bin", to_blue ? wp_.place_low_blue : wp_.place_low_red,
                       exp.lower_into_bin_duration, exp.disturb_carry_max, false, false));
 }
 
@@ -725,7 +615,7 @@ bool ExpertFsm::run_single_fsm_step(double now_s, const JointAngles& q_measured)
         step_active_ = false;
         return !tick_emit_traj_;
     }
-    if (!shadow_ && elapsed_s > steps_.front().timeout_s) {
+    if (elapsed_s > steps_.front().timeout_s) {
         fail_episode(join_msg({"TIMEOUT_", current_label_}), q_measured, now_s);
     }
     return false;
@@ -758,15 +648,8 @@ ExpertTickOutput ExpertFsm::tick(double now_s, const JointAngles& q_measured,
         slip_detected_in_lift_ = true;
     }
 
-    if (shadow_ && current_label_ == kLowerLabel && shadow_input_.applied_force_n < 0.0) {
-        enter_phase(EpisodePhase::kRelease);
-    }
-
-    const std::string loss_code = shadow_ ? shadow_loss_code() : "";
     // NEGATIVE SPACE
-    if (!loss_code.empty()) {
-        fail_episode(loss_code, q_measured, now_s);
-    } else if (!shadow_ && phase_ == EpisodePhase::kCarryToBin && haptic.grip_lost) {
+    if (phase_ == EpisodePhase::kCarryToBin && haptic.grip_lost) {
         fail_episode("GRIP_LOST", q_measured, now_s);
     } else {
         advance_fsm_queue(now_s, q_measured);
@@ -777,35 +660,17 @@ ExpertTickOutput ExpertFsm::tick(double now_s, const JointAngles& q_measured,
     out.step_label = current_label_;
     out.failure_code = failure_code_;
     out.following_path = move_interpolating_;
-    out.path_elapsed_s = move_time_s(now_s);
+    out.path_elapsed_s = now_s - move_start_s_;
     out.q_ref_smooth = move_interpolating_ ? move_.clean_pose(out.path_elapsed_s) : move_.goal;
     out.emit_new_trajectory = tick_emit_traj_;
     if (tick_emit_traj_) {
-        out.trajectory = move_.sample_path();
+        out.trajectory = move_.sample_path(cfg_.expert.path_sample_time);
     }
     out.requested_force_n = requested_force_n_;
     out.clear_haptic_reference = tick_clear_ref_;
     out.decided_stiffness = decided_stiffness_;
     out.decided_mass = decided_mass_;
     out.decided_bin = decided_bin_;
-    out.eps_at_decision = eps_at_decision_;
-    out.regrasp_count = regrasp_count_;
-    return out;
-}
-
-ExpertTickOutput ExpertFsm::tick_shadow(double now_s, const ShadowInput& input) {
-    // NEGATIVE SPACE
-    invariant(shadow_, "tick_shadow needs begin_shadow first");
-    require_joint_angles(input.q_cmd, "shadow q_cmd");
-    require_finite(input.requested_force_n, "shadow requested_force_n");
-    require_finite(input.applied_force_n, "shadow applied_force_n");
-    shadow_input_ = input;
-
-    ExpertTickOutput out = tick(now_s, input.q_measured, input.haptic);
-    out.q_label =
-        move_interpolating_ ? move_.clean_pose(progress_s_ + (1.0 / cfg_.policy_rate)) : move_.goal;
-    out.label_valid = phase_ != EpisodePhase::kIdle && phase_ != EpisodePhase::kFailed &&
-                      !opening_would_drop_block();
     return out;
 }
 

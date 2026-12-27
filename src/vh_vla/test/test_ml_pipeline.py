@@ -2,8 +2,8 @@
 test_ml_pipeline.py
 What:  Offline unit tests verifying ActionTokenizer round-trip error and NaN rejection, SVD
        simplex prompt whitening, RT1Lite frame-causal attention invariance, Rule-A gradients and
-       loading of expert plus DAgger recordings for continued training.
-Core:  TestStep11And12MlPipeline
+       loading and splitting of recordings.
+Core:  TestMlPipeline
 Shell: Loads repository-root params.yaml on disk.
 """
 
@@ -19,19 +19,17 @@ import torch
 from vh_vla.core.contracts import ContractViolationError, EpisodePhase, PromptId, SystemConfig
 from vh_vla.ml.rt1_lite import RT1Lite, TokenLearner, overgrip_penalty
 from vh_vla.ml.tokenizer_and_data import (
-    ACTION_NAMES,
     ROUTE_BLUE_LABEL,
     ROUTE_IGNORE_LABEL,
     ActionTokenizer,
     cache_prompt_embeddings,
     load_embeddings,
-    load_training_split,
     load_usable_episodes,
     preprocess_frames,
     preprocess_state,
+    split_by_episode,
     window_indices,
 )
-from vh_vla.ml.train import load_initial_run
 
 TEST_JOINT_BOUND_RAD = 0.2
 TEST_SAMPLE_A = (0.05, -0.12, 0.0, 0.19)
@@ -54,8 +52,8 @@ NORM_ATOL = 1.0e-3
 TEST_STEPS = 6
 TEST_INVALID_STEP = 2
 TEST_EPISODES = 10
-WIDER_SCALE = 2.0
 VAL_FRACTION = 0.2
+TEST_SPLIT_SEED = 0
 JAMMED_TORQUE_NM = 1000.0
 SMALL_JOINT_ERROR_RAD = 0.03
 MIN_VISIBLE_CHANGE = 0.05
@@ -81,8 +79,8 @@ def _find_params_yaml() -> Path:
     raise FileNotFoundError("params.yaml not found in any parent directory")
 
 
-class TestStep11And12MlPipeline(unittest.TestCase):
-    """Offline CPU tests for Step 11 & Step 12 ML contracts, causality and physics loss."""
+class TestMlPipeline(unittest.TestCase):
+    """Offline CPU tests for ML contracts, causality and physics loss."""
 
     cfg: SystemConfig
 
@@ -110,13 +108,11 @@ class TestStep11And12MlPipeline(unittest.TestCase):
         high = [TEST_JOINT_BOUND_RAD] * self.cfg.arm_dof + [self.cfg.max_squeeze_force]
         return ActionTokenizer(low, high, ml.num_bins, ml.action_dim, ml.min_num_bins)
 
-    def _write_episode(
-        self, split_dir: Path, ep_id: int, mode: str, success: bool, flags: list[str]
-    ) -> None:
+    def _write_episode(self, split_dir: Path, ep_id: int, success: bool, flags: list[str]) -> None:
         """
         Purpose:    Writes one synthetic recording without frames, as arena_supervisor.py does. The
                     label at TEST_INVALID_STEP is marked invalid.
-        Input:      split_dir Path, ep_id int, mode str, success bool and flags list[str].
+        Input:      split_dir Path, ep_id int, success bool and flags list[str].
         Output:     None.
         Complexity: O(TEST_STEPS) time and memory.
         Hazards:    None.
@@ -130,7 +126,7 @@ class TestStep11And12MlPipeline(unittest.TestCase):
             "target_bin": "blue",
         }
         (ep_dir / "meta.json").write_text(
-            json.dumps({"episode": info, "mode": mode, "flags": flags}), encoding="utf-8"
+            json.dumps({"episode": info, "flags": flags}), encoding="utf-8"
         )
         (ep_dir / "result.json").write_text(json.dumps({"success": success}), encoding="utf-8")
         valid = np.ones(TEST_STEPS, dtype=bool)
@@ -138,6 +134,7 @@ class TestStep11And12MlPipeline(unittest.TestCase):
         np.savez(
             ep_dir / "steps.npz",
             q_meas=np.zeros((TEST_STEPS, self.cfg.arm_dof)),
+            q_ref=np.zeros((TEST_STEPS, self.cfg.arm_dof)),
             fingers=np.zeros((TEST_STEPS, self.cfg.finger_dof)),
             grip_force_cmd=np.zeros(TEST_STEPS),
             finger_force=np.zeros((TEST_STEPS, self.cfg.finger_dof)),
@@ -148,10 +145,10 @@ class TestStep11And12MlPipeline(unittest.TestCase):
             action_valid=valid,
         )
 
-    def test_failed_dagger_episode_is_used_but_failed_expert_is_not(self) -> None:
+    def test_failed_and_flagged_episodes_and_invalid_labels_are_left_out(self) -> None:
         """
-        Purpose:    Proves a failed DAgger episode is kept with only its valid labels, while failed
-                    expert episodes and DAgger episodes with recording faults are left out.
+        Purpose:    Proves only a successful episode without flags is used, without its steps that
+                    have no valid label.
         Input:      None.
         Output:     None.
         Complexity: O(1) time, O(1) memory.
@@ -159,19 +156,37 @@ class TestStep11And12MlPipeline(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             split = Path(tmp)
-            self._write_episode(split, 0, "dagger", False, ["failed:POLICY_MAX_STEPS"])
-            self._write_episode(split, 1, "expert", False, ["failed:GRIP_LOST"])
-            self._write_episode(split, 2, "dagger", False, ["dropped_frames:1"])
-            self._write_episode(split, 3, "expert", True, [])
-            episodes = load_usable_episodes(split, self.cfg.arm_dof)
-        self.assertEqual([ep["name"] for ep in episodes], ["episode_00000", "episode_00003"])
+            self._write_episode(split, 0, False, ["failed:GRIP_LOST"])
+            self._write_episode(split, 1, False, [])
+            self._write_episode(split, 2, True, ["dropped_frames:1"])
+            self._write_episode(split, 3, True, [])
+            episodes = load_usable_episodes(split, self.cfg)
+        self.assertEqual([ep["name"] for ep in episodes], ["episode_00003"])
         self.assertEqual(np.flatnonzero(~episodes[0]["valid"]).tolist(), [TEST_INVALID_STEP])
+
+    def test_split_repeats_and_never_shares_an_episode(self) -> None:
+        """
+        Purpose:    Proves the same seed gives the same validation episodes and no episode is used
+                    for both training and validation.
+        Input:      None.
+        Output:     None.
+        Complexity: O(TEST_EPISODES) time and memory.
+        Hazards:    None.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            for ep_id in range(TEST_EPISODES):
+                self._write_episode(Path(tmp), ep_id, True, [])
+            episodes = load_usable_episodes(Path(tmp), self.cfg)
+        train, val = split_by_episode(episodes, VAL_FRACTION, TEST_SPLIT_SEED)
+        self.assertEqual(split_by_episode(episodes, VAL_FRACTION, TEST_SPLIT_SEED), (train, val))
+        self.assertEqual(len(val), round(VAL_FRACTION * TEST_EPISODES))
+        names = [ep["name"] for ep in train + val]
+        self.assertEqual(sorted(names), [ep["name"] for ep in episodes])
 
     def test_route_labels_ignore_disturbance_corrections_before_the_swing(self) -> None:
         """
-        Purpose:    Proves the swing onset comes from the planned pose q_ref when it is there, so
-                    a corrective joint 1 label before the swing does not end the route labels
-                    early. Old recordings without q_ref still use the action label.
+        Purpose:    Proves the swing onset comes from the planned pose q_ref, so a corrective
+                    joint 1 label before the swing does not end the route labels early.
         Input:      None.
         Output:     None.
         Complexity: O(TEST_STEPS) time and memory.
@@ -179,94 +194,17 @@ class TestStep11And12MlPipeline(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             split = Path(tmp)
-            for ep_id in range(2):
-                self._write_episode(split, ep_id, "expert", True, [])
-                npz = split / f"episode_{ep_id:05d}" / "steps.npz"
-                steps = dict(np.load(npz))
-                steps["phase"][:] = int(EpisodePhase.CARRY_TO_BIN)
-                steps["action"][:-1, 0] = CARRY_LABEL_DQ1
-                if ep_id == 0:
-                    steps["q_ref"] = np.zeros((TEST_STEPS, self.cfg.arm_dof))
-                    steps["q_ref"][1:, 0] = np.cumsum(CARRY_PLAN_DQ1)
-                np.savez(npz, **steps)
-            episodes = load_usable_episodes(split, self.cfg.arm_dof)
-        blue, ignore = ROUTE_BLUE_LABEL, ROUTE_IGNORE_LABEL
-        self.assertEqual(episodes[0]["route"].tolist(), [blue] * 4 + [ignore])
-        self.assertEqual(episodes[1]["route"].tolist(), [blue] + [ignore] * 4)
-
-    def test_added_dagger_folder_keeps_the_base_validation_episodes(self) -> None:
-        """
-        Purpose:    Proves adding a DAgger folder leaves the base train/val split unchanged and no
-                    episode appears in both parts, even for a folder with a single episode.
-        Input:      None.
-        Output:     None.
-        Complexity: O(TEST_EPISODES) time and memory.
-        Hazards:    None.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            base, extra = Path(tmp) / "train", Path(tmp) / "dagger_1"
-            for ep_id in range(TEST_EPISODES):
-                self._write_episode(base, ep_id, "expert", True, [])
-            self._write_episode(extra, 0, "dagger", False, [])
-            _, val_base = load_training_split([base], self.cfg.arm_dof, VAL_FRACTION)
-            train, val = load_training_split([base, extra], self.cfg.arm_dof, VAL_FRACTION)
-        self.assertEqual([ep["dir"] for ep in val], [ep["dir"] for ep in val_base])
-        self.assertEqual(len({ep["dir"] for ep in train + val}), TEST_EPISODES + 1)
-        self.assertEqual(len(train) + len(val), TEST_EPISODES + 1)
-
-    def test_tokenizer_takes_the_widest_bounds_of_all_folders(self) -> None:
-        """
-        Purpose:    Proves one tokenizer built from two action_limits.json files covers both, and
-                    that covers() rejects the narrower one.
-        Input:      None.
-        Output:     None.
-        Complexity: O(action_dim) time and memory.
-        Hazards:    None.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            paths = [Path(tmp) / "a.json", Path(tmp) / "b.json"]
-            for path, wide_name in zip(paths, ACTION_NAMES, strict=False):
-                limits = {
-                    name: {
-                        "min": -TEST_JOINT_BOUND_RAD * (WIDER_SCALE if name == wide_name else 1.0),
-                        "max": TEST_JOINT_BOUND_RAD,
-                    }
-                    for name in ACTION_NAMES
-                }
-                path.write_text(json.dumps(limits), encoding="utf-8")
-            both = ActionTokenizer.from_limits_files(paths, self.cfg.ml)
-            first = ActionTokenizer.from_limits_files(paths[:1], self.cfg.ml)
-        wide = -TEST_JOINT_BOUND_RAD * WIDER_SCALE
-        self.assertEqual(both.low.tolist()[:2], [wide, wide])
-        self.assertTrue(both.covers(first))
-        self.assertFalse(first.covers(both))
-
-    def test_continued_run_keeps_its_tokenizer_and_rejects_wider_actions(self) -> None:
-        """
-        Purpose:    Proves load_initial_run restores the weights with the checkpoint's own bins and
-                    stops when the new data needs wider bounds.
-        Input:      None.
-        Output:     None.
-        Complexity: O(model parameters).
-        Hazards:    None.
-        """
-        tok = self._make_test_tokenizer()
-        model = RT1Lite.from_ml_spec(self.cfg.ml, pretrained=False)
-        narrow = ActionTokenizer.from_dict({**tok.to_dict(), "low": (tok.low / WIDER_SCALE)})
-        wide = ActionTokenizer.from_dict({**tok.to_dict(), "low": (tok.low * WIDER_SCALE)})
-        with tempfile.TemporaryDirectory() as tmp:
-            payload = {
-                "model": model.state_dict(),
-                "model_config": model.model_config(),
-                "tokenizer": tok.to_dict(),
-            }
-            torch.save(payload, Path(tmp) / "best.pt")
-            loaded, kept = load_initial_run(Path(tmp), narrow, self.cfg.ml)
-            with self.assertRaises(ContractViolationError):
-                load_initial_run(Path(tmp), wide, self.cfg.ml)
-        self.assertEqual(kept.to_dict(), tok.to_dict())
-        for name, value in model.state_dict().items():
-            self.assertTrue(torch.equal(value, loaded.state_dict()[name]), name)
+            self._write_episode(split, 0, True, [])
+            npz = split / "episode_00000" / "steps.npz"
+            steps = dict(np.load(npz))
+            steps["phase"][:] = int(EpisodePhase.CARRY_TO_BIN)
+            steps["action"][:-1, 0] = CARRY_LABEL_DQ1
+            steps["q_ref"][1:, 0] = np.cumsum(CARRY_PLAN_DQ1)
+            np.savez(npz, **steps)
+            episodes = load_usable_episodes(split, self.cfg)
+        self.assertEqual(
+            episodes[0]["route"].tolist(), [ROUTE_BLUE_LABEL] * 4 + [ROUTE_IGNORE_LABEL]
+        )
 
     def test_preprocess_frames_spans_the_standard_imagenet_range(self) -> None:
         """
@@ -408,7 +346,7 @@ class TestStep11And12MlPipeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             npz_path = Path(tmp) / "prompts.npz"
             cache_prompt_embeddings(self.cfg, npz_path, offline_deterministic=True)
-            emb = load_embeddings(npz_path, whiten=True)
+            emb = load_embeddings(npz_path)
             self.assertEqual(len(emb), num_prompts)
             mat = np.stack([emb[k] for k in sorted(emb)], axis=0)
             gram = mat @ mat.T

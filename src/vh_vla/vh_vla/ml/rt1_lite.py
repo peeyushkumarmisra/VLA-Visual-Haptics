@@ -25,6 +25,7 @@ ATTN_INV_SQRT_EXP = -0.5
 POS_EMBED_INIT_STD = 0.02
 SPATIAL_FLATTEN_DIM = 2
 IMAGE_AXES = 2
+GRID_EDGE = 1.0
 LAST_DIM = -1
 SECOND_LAST_DIM = -2
 
@@ -84,7 +85,9 @@ def cell_grid(rows: int, cols: int) -> torch.Tensor:
     Hazards:    None.
     """
     y, x = torch.meshgrid(
-        torch.linspace(-1.0, 1.0, rows), torch.linspace(-1.0, 1.0, cols), indexing="ij"
+        torch.linspace(-GRID_EDGE, GRID_EDGE, rows),
+        torch.linspace(-GRID_EDGE, GRID_EDGE, cols),
+        indexing="ij",
     )
     return torch.stack([x.flatten(), y.flatten()], dim=LAST_DIM)
 

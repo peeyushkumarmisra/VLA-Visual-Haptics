@@ -197,7 +197,7 @@ enum class ShieldRule : std::uint8_t {
 
 /** Who drives the arm: the scripted expert or the trained policy. */
 // TYPED
-enum class ExecutionMode : std::uint8_t { kExpert = 0, kPolicy = 1, kDagger = 2 };
+enum class ExecutionMode : std::uint8_t { kExpert = 0, kPolicy = 1 };
 
 /** Steps of one pick-and-place episode. Same values as ExecutorStatus.msg. */
 // TYPED

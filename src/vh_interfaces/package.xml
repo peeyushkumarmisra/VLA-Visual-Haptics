@@ -6,7 +6,7 @@
     <!-- Package -->
     <name>vh_interfaces</name>
     <version>0.1.0</version>
-    <description>Typed ROS 2 message and service contracts for Visual-Haptics VLA v2.</description>
+    <description>Typed ROS 2 message and service contracts for Visual-Haptics VLA.</description>
     <maintainer email="peeyush@vla.local">Peeyush Kumar Misra</maintainer>
     <license>MIT</license>
 

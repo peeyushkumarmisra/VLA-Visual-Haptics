@@ -24,9 +24,9 @@ from vh_vla.core.contracts import MlSpec, SystemConfig, invariant
 from vh_vla.ml.train import load_trained_run
 
 LOGGER = logging.getLogger(__name__)
-DEFAULT_INTRA_THREADS = 2
+INTRA_OP_THREADS = 2
 INTER_OP_THREADS = 1
-DEFAULT_AUDIT_TRIALS = 30
+AUDIT_TRIALS = 30
 AUDIT_WARMUP_TRIALS = 5
 AUDIT_RNG_SEED = 42
 SEC_TO_MS = 1.0e3
@@ -50,11 +50,11 @@ def _default_params_yaml() -> Path:
 
 
 def create_ort_session(
-    onnx_path: Path, providers: list[str] | None = None, intra_threads: int = DEFAULT_INTRA_THREADS
+    onnx_path: Path, providers: list[str] | None = None
 ) -> ort.InferenceSession:
     """
     Purpose:    Creates a bounded-thread ONNX Runtime session preferring CUDA when available.
-    Input:      onnx_path Path, optional provider priority list and intra_threads int.
+    Input:      onnx_path Path and optional provider priority list.
     Output:     ort.InferenceSession.
     Complexity: O(model size) session initialization.
     Hazards:    Raises RuntimeError if onnx_path is unreadable or invalid.
@@ -63,7 +63,7 @@ def create_ort_session(
     avail = ort.get_available_providers()
     active = [p for p in wanted if p in avail] or ["CPUExecutionProvider"]
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = intra_threads
+    opts.intra_op_num_threads = INTRA_OP_THREADS
     opts.inter_op_num_threads = INTER_OP_THREADS
     return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=active)
 
@@ -122,18 +122,14 @@ def export_onnx_graph(module: nn.Module, out_path: Path, device: torch.device, m
 
 
 def audit_and_benchmark(
-    torch_model: nn.Module,
-    onnx_path: Path,
-    device: torch.device,
-    ml: MlSpec,
-    num_trials: int = DEFAULT_AUDIT_TRIALS,
+    torch_model: nn.Module, onnx_path: Path, device: torch.device, ml: MlSpec
 ) -> None:
     """
     Purpose:    Verifies PyTorch-vs-ONNX numerical logit parity against ml.onnx_atol and reports
                 argmax bin agreement plus p50/p95 inference latency in milliseconds.
-    Input:      torch_model, onnx_path, device, ml MlSpec and num_trials int.
+    Input:      torch_model, onnx_path, device and ml MlSpec.
     Output:     None (prints parity and latency summary).
-    Complexity: O(num_trials * forward).
+    Complexity: O(AUDIT_TRIALS * forward).
     Hazards:    ContractViolationError if FP32 ONNX logit drift exceeds ml.onnx_atol.
     """
     sess = create_ort_session(onnx_path)
@@ -142,7 +138,7 @@ def audit_and_benchmark(
     exact_bins = 0
     latencies_ms: list[float] = []
 
-    for trial in range(num_trials):
+    for trial in range(AUDIT_TRIALS):
         f_np = rng.standard_normal(
             (1, ml.num_frames, ml.image_channels, ml.image_size, ml.image_size)
         ).astype(np.float32)
@@ -176,7 +172,7 @@ def audit_and_benchmark(
         sess.get_providers()[0],
         max_diff,
         exact_bins,
-        num_trials,
+        AUDIT_TRIALS,
         p50,
         p95,
     )
@@ -191,7 +187,7 @@ def main() -> None:
                 present) ONNX graphs and benchmarking both.
     Input:      None (reads sys.argv).
     Output:     None.
-    Complexity: O(export + audit_trials * forward).
+    Complexity: O(export + AUDIT_TRIALS * forward).
     Hazards:    ContractViolationError if FP32 parity check fails.
     """
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -203,7 +199,7 @@ def main() -> None:
     cfg = SystemConfig.from_yaml(Path(args.params))
     run_dir = Path(args.run_dir)
     cpu_dev = torch.device("cpu")
-    model_cpu, _, _ = load_trained_run(run_dir, "best.pt", device="cpu")
+    model_cpu = load_trained_run(run_dir, "cpu")
 
     fp32_path = run_dir / "model_fp32.onnx"
     export_onnx_graph(model_cpu, fp32_path, cpu_dev, cfg.ml)
@@ -211,7 +207,7 @@ def main() -> None:
 
     if torch.cuda.is_available():
         cuda_dev = torch.device("cuda")
-        model_cuda, _, _ = load_trained_run(run_dir, "best.pt", device="cuda")
+        model_cuda = load_trained_run(run_dir, "cuda")
         fp16_path = run_dir / "model_fp16.onnx"
         export_onnx_graph(Fp16GraphWrapper(model_cuda), fp16_path, cuda_dev, cfg.ml)
         audit_and_benchmark(model_cuda, fp16_path, cuda_dev, cfg.ml)

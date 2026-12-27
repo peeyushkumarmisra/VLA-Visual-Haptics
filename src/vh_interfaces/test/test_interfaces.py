@@ -81,7 +81,6 @@ class TestVhInterfaces(unittest.TestCase):
         """
         self.assertEqual(ExecutorStatus.MODE_EXPERT, int(ExecutionMode.EXPERT))
         self.assertEqual(ExecutorStatus.MODE_POLICY, int(ExecutionMode.POLICY))
-        self.assertEqual(ExecutorStatus.MODE_DAGGER, int(ExecutionMode.DAGGER))
 
         self.assertEqual(ExecutorStatus.PHASE_IDLE, int(EpisodePhase.IDLE))
         self.assertEqual(ExecutorStatus.PHASE_HOMING, int(EpisodePhase.HOMING))
@@ -127,7 +126,6 @@ class TestVhInterfaces(unittest.TestCase):
         self.assertEqual(req.PROMPT_P_MASS_1, int(PromptId.P_MASS_1))
         self.assertEqual(req.MODE_EXPERT, int(ExecutionMode.EXPERT))
         self.assertEqual(req.MODE_POLICY, int(ExecutionMode.POLICY))
-        self.assertEqual(req.MODE_DAGGER, int(ExecutionMode.DAGGER))
 
         forbidden_fields = (
             "stiffness",

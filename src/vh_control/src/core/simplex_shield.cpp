@@ -22,7 +22,6 @@ constexpr double kClampEps = 1.0e-12;
 constexpr double kHalfStep = 0.5;
 constexpr double kTwo = 2.0;
 constexpr double kHermiteCubicC1 = 3.0;
-constexpr double kFullRangeWindupRad = 100.0;
 
 }  // namespace
 
@@ -263,7 +262,7 @@ SafeArmCommand SimplexShield::command_arm_waypoint(const JointAngles& q_target,
     invariant(duration_s > 0.0, "duration_s must be > 0 in command_arm_waypoint");
 
     const ProjectedArmCommand proj = kin_->project_arm_command(
-        q_target, q_cmd_, q_measured, kFullRangeWindupRad, cfg_.workspace_floor_z,
+        q_target, q_cmd_, q_measured, cfg_.path_windup_guard, cfg_.workspace_floor_z,
         cfg_.floor_near_table_margin, cfg_.joint_limit_margin);
     q_cmd_ = proj.q_safe;
 
@@ -295,7 +294,7 @@ SafeArmCommand SimplexShield::command_arm_path(const std::vector<TrajectoryWaypo
         invariant(path_.empty() || wp.time_from_start_s > path_.back().time_from_start_s,
                   "command_arm_path times must increase");
         const ProjectedArmCommand proj = kin_->project_arm_command(
-            wp.positions, q_prev, q_measured, kFullRangeWindupRad, cfg_.workspace_floor_z,
+            wp.positions, q_prev, q_measured, cfg_.path_windup_guard, cfg_.workspace_floor_z,
             cfg_.floor_near_table_margin, cfg_.joint_limit_margin);
         TrajectoryWaypoint safe{proj.q_safe, wp.velocities, wp.time_from_start_s};
         for (std::size_t j = 0; j < kArmDof; ++j) {

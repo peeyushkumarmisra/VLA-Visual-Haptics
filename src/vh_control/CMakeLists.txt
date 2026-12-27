@@ -142,8 +142,7 @@ if(BUILD_TESTING)
     )
     add_custom_target(vh_expanded_test_urdf DEPENDS "${VH_EXPANDED_URDF}")
 
-    foreach(TEST_NAME test_urdf_kinematics test_haptics_and_shield test_expert_and_fuzz
-            test_shadow_expert)
+    foreach(TEST_NAME test_urdf_kinematics test_haptics_and_shield test_expert_and_fuzz)
         ament_add_gtest(${TEST_NAME} test/${TEST_NAME}.cpp)
         add_dependencies(${TEST_NAME} vh_expanded_test_urdf)
         target_link_libraries(${TEST_NAME} vh_control_core)

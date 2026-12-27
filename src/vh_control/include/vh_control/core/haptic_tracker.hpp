@@ -30,7 +30,6 @@ struct RawProbeSample {
 /** Baseline pixel geometry captured once at settled gentle contact (contact_force). */
 // TYPED
 struct LatchedReference {
-    double stamp_s{0.0};
     double w0_px{0.0};
     double dy0_px{0.0};
     double left_marker_area_px{0.0};
@@ -40,12 +39,9 @@ struct LatchedReference {
 /** Complete optical-haptic state evaluated at control timestamp now_s. */
 // TYPED
 struct HapticSnapshot {
-    bool has_observation{false};
     ProbeStatus effective_status{ProbeStatus::kNotFound};
-    double age_s{0.0};
     bool topic_fresh{false};
     bool fresh_valid{false};
-    bool is_settled{false};
     bool reference_latched{false};
     double d_px{0.0};
     double w0_px{0.0};
@@ -109,15 +105,6 @@ class HapticTracker {
      * Hazards:    ContractViolationError on any non-finite field in sample.
      */
     void update_observation(const RawProbeSample& sample, bool allow_auto_latch = true);
-
-    /**
-     * Purpose:    Attempts to latch (W0, dy0) on the stored observation if still fresh at now_s.
-     * Input:      now_s double s, current control clock.
-     * Output:     bool, true if a reference is latched on return.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    ContractViolationError on non-finite now_s.
-     */
-    [[nodiscard]] bool try_latch(double now_s);
 
     /**
      * Purpose:    Computes freshness, partial-occlusion promotion, visual strain eps_vis and

@@ -20,14 +20,16 @@
 
 namespace vh_control::controllers {
 
-/** Real-time 1 kHz effort controller plugin enforcing differential finger centering and watchdog.
- */
+/** Real-time 1 kHz effort controller plugin for finger centering with a command watchdog. */
 class GripperCenteringController : public controller_interface::ControllerInterface {
   public:
     /**
-     * Purpose:    Declares node parameters for params_yaml_path, finger joint names and force
-     * topic. Input:      None. Output:     CallbackReturn::SUCCESS on declaration. Complexity: O(1)
-     * time, O(1) memory. Hazards:    None.
+     * Purpose:    Declares node parameters for params_yaml_path, finger joint names and
+     *             force topic.
+     * Input:      None.
+     * Output:     CallbackReturn::SUCCESS on declaration.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
      */
     controller_interface::CallbackReturn on_init() override;
 

@@ -2,8 +2,7 @@
 """
 arena_supervisor.py
 What:  Crash-atomic Gazebo Harmonic + ROS 2 episode supervisor, watchdog, pose oracle and 5 Hz
-       demonstration dataset writer for MODE_EXPERT collection, MODE_POLICY evaluation and
-       MODE_DAGGER collection, where the policy drives and the expert labels every state.
+       demonstration dataset writer for both MODE_EXPERT collection and MODE_POLICY evaluation.
 Core:  _sample_intervals, build_schedule, corrective_actions, _img_to_bgr
 Shell: ArenaSupervisor (Gazebo gz.transport13 spawn/stats/poses, ROS 2 service/topics, atomic IO)
 """
@@ -50,12 +49,8 @@ ROBOT_LINKS = frozenset(
 CRITICAL_DAMPING_FACTOR = 2.0
 NS_TO_SEC = 1.0e-9
 HALF_FACTOR = 0.5
-GZ_REMOVE_TIMEOUT_MS = 2500
-GZ_CREATE_TIMEOUT_MS = 5000
-GZ_SUBPROC_TIMEOUT_S = 30
 WATCHDOG_EXIT_CODE = 3
 MIN_TRANSITION_STEPS = 2
-MIN_USABLE_STEPS = 10
 TRAIN_SCHEDULE_SEED = 1234
 EVAL_SCHEDULE_SEED = 5678
 DEFAULT_EPISODES_PER_CELL = 20
@@ -66,11 +61,6 @@ MAX_VARIATION_SEED = 2**32 - 1
 JSON_INDENT = 2
 ZERO_EPS = 0
 TERMINAL_PHASES = (ExecutorStatus.PHASE_DONE, ExecutorStatus.PHASE_FAILED)
-MODE_CONSTANTS = {
-    "expert": StartEpisode.Request.MODE_EXPERT,
-    "policy": StartEpisode.Request.MODE_POLICY,
-    "dagger": StartEpisode.Request.MODE_DAGGER,
-}
 RESTING_PHASES = (ExecutorStatus.PHASE_IDLE, *TERMINAL_PHASES)
 
 
@@ -227,59 +217,6 @@ def corrective_actions(
     return action
 
 
-def shadow_actions(
-    q_label: np.ndarray, q_cmd: np.ndarray, force_label: np.ndarray, max_step_rad: float
-) -> np.ndarray:
-    """
-    Purpose:    Labels every state the policy visited with the step the expert would take from it.
-    Input:      q_label (T, dof) expert pose one policy period ahead in rad, q_cmd (T, dof)
-                commanded pose in rad, force_label (T,) grip force the expert wants in N,
-                max_step_rad float, limit the executor applies.
-    Output:     np.ndarray (T, dof + 1), joint steps in rad and next grip force in N, as in
-                corrective_actions. The last row repeats its own force.
-    Complexity: O(T) time and memory.
-    Hazards:    ValueError if the arrays have different lengths.
-    """
-    steps = np.clip(q_label - q_cmd, -max_step_rad, max_step_rad)
-    next_force = np.concatenate([force_label[1:], force_label[-1:]])
-    return np.concatenate([steps, next_force[:, None]], axis=1)
-
-
-def label_is_trusted(
-    st: ExecutorStatus,
-    ep: dict[str, Any],
-    block_xyz: tuple[float, float, float] | None,
-    cfg: SystemConfig,
-) -> bool:
-    """
-    Purpose:    Checks one expert label against the true block. A badly driven probe can make the
-                labelling expert judge the block wrong, and it does not notice a pushed block.
-                Used for the data only.
-    Input:      st ExecutorStatus, ep schedule entry with the true block, block_xyz latest block
-                position in m or None, cfg SystemConfig.
-    Output:     bool, False when the label is invalid, steers to a spot the block was pushed away
-                from, follows a wrong judgement or squeezes a soft and light block harder than
-                soft_carry_force.
-    Complexity: O(1) time, O(1) memory.
-    Hazards:    Only meaningful in MODE_DAGGER, label_valid is false in the other modes.
-    """
-    if not st.label_valid:
-        return False
-    if block_xyz is not None and st.shadow_phase == ExecutorStatus.PHASE_APPROACH:
-        shift_m = math.dist(block_xyz[: cfg.spatial_xy_dim], ep["block_xy_m"])
-        if shift_m > cfg.supervisor.label_block_shift_max:
-            return False
-    soft, light = ep["stiffness_class"] == "soft", ep["mass_class"] == "light"
-    stiffness = ExecutorStatus.STIFFNESS_SOFT if soft else ExecutorStatus.STIFFNESS_STIFF
-    mass = ExecutorStatus.MASS_LIGHT if light else ExecutorStatus.MASS_HEAVY
-    unknown = ExecutorStatus.CLASS_UNKNOWN
-    judged_right = st.decided_stiffness in (unknown, stiffness) and st.decided_mass in (
-        unknown,
-        mass,
-    )
-    return judged_right and not (soft and light and st.force_label_n > cfg.soft_carry_force)
-
-
 def _img_to_bgr(msg: Image, channels: int) -> np.ndarray:
     """
     Purpose:    Converts an incoming RGB8 ROS Image message into a contiguous OpenCV BGR array.
@@ -328,7 +265,6 @@ class ArenaSupervisor(Node):
         self.recording = False
         self.awaiting_start = False
         self.active_episode_id: int | None = None
-        self.active_episode: dict[str, Any] = {}
         self.frames_bgr: list[np.ndarray] = []
         self.step_rows: list[dict[str, Any]] = []
         self.dropped_frames = 0
@@ -421,7 +357,6 @@ class ArenaSupervisor(Node):
             ep_id = self.active_episode_id
             img = self.latest_canvas
             st = self.latest_status
-            block_xyz = self.gz_block_xyz
         if st is None or st.episode_id != ep_id:
             return
         if img is None:
@@ -450,11 +385,7 @@ class ArenaSupervisor(Node):
                 "fingers": list(st.finger_pos_m),
                 "finger_force": list(st.finger_force_n),
                 "safe_force": float(st.safe_force_n),
-                "req_force": float(st.requested_force_n),
-                "phase": int(st.shadow_phase if self.args.mode == "dagger" else st.phase),
-                "q_label": list(st.q_label_rad),
-                "force_label": float(st.force_label_n),
-                "label_valid": label_is_trusted(st, self.active_episode, block_xyz, self.cfg),
+                "phase": int(st.phase),
                 "shield_rule": int(st.shield_rule),
                 "probe_status": int(st.probe_status),
                 "eps_vis": float(st.eps_vis),
@@ -475,7 +406,7 @@ class ArenaSupervisor(Node):
         sup = self.cfg.supervisor
         req_rm = Entity(name="mystery_block", type=Entity.MODEL)
         self.gz.request(
-            f"/world/{self.args.world}/remove", req_rm, Entity, Boolean, GZ_REMOVE_TIMEOUT_MS
+            f"/world/{self.args.world}/remove", req_rm, Entity, Boolean, sup.gz_remove_timeout_ms
         )
         time.sleep(sup.post_remove_settle)
 
@@ -508,7 +439,7 @@ class ArenaSupervisor(Node):
             req_sp,
             EntityFactory,
             Boolean,
-            GZ_CREATE_TIMEOUT_MS,
+            sup.gz_create_timeout_ms,
         )
         if not (ok and rep.data):
             subprocess.run(
@@ -534,7 +465,7 @@ class ArenaSupervisor(Node):
                 ],
                 check=True,
                 capture_output=True,
-                timeout=GZ_SUBPROC_TIMEOUT_S,
+                timeout=sup.gz_create_cli_timeout,
             )
         time.sleep(sup.post_spawn_settle)
         with self.lock:
@@ -567,23 +498,23 @@ class ArenaSupervisor(Node):
             return low_rtf_since
         return None
 
-    def _landed_bin(self) -> tuple[str, tuple[float, float, float] | None]:
+    def _landed_bin(self) -> str:
         """
         Purpose:    Checks whether mystery_block landed inside the blue bin, red bin or neither.
         Input:      None (reads cached gz_block_xyz).
-        Output:     (bin_name, xyz) tuple.
+        Output:     str, "blue", "red", "none" or "unknown".
         Complexity: O(1) time, O(1) memory.
-        Hazards:    Returns ("unknown", None) if no Gazebo pose has arrived yet.
+        Hazards:    Returns "unknown" if no Gazebo pose has arrived yet.
         """
         with self.lock:
             xyz = self.gz_block_xyz
         if xyz is None:
-            return "unknown", None
+            return "unknown"
         half_ext = self.cfg.supervisor.bin_half_extent
         for b_id, (cx, cy) in self.bin_centers_m.items():
             if abs(xyz[0] - cx) <= half_ext and abs(xyz[1] - cy) <= half_ext:
-                return ("blue" if b_id == BinId.BLUE else "red"), xyz
-        return "none", xyz
+                return "blue" if b_id == BinId.BLUE else "red"
+        return "none"
 
     def _save_episode_atomic(
         self,
@@ -594,7 +525,7 @@ class ArenaSupervisor(Node):
         success: bool,
     ) -> None:
         """
-        Purpose:    Writes PNG frames, compressed steps.npz with expert action labels,
+        Purpose:    Writes PNG frames, compressed steps.npz with corrective action labels,
                     meta.json and result.json into a staging directory then renames atomically.
         Input:      split_dir Path, ep dict, final_st ExecutorStatus, landed str, success bool.
         Output:     None.
@@ -631,20 +562,10 @@ class ArenaSupervisor(Node):
         phase = np.array([r["phase"] for r in self.step_rows], dtype=np.uint8)
 
         # CONTRACT
-        max_step_rad = self.cfg.expert.max_policy_step
-        if self.args.mode == "dagger":
-            q_label = np.array([r["q_label"] for r in self.step_rows], dtype=np.float64).reshape(
-                -1, arm_dof
-            )
-            force_label = np.array([r["force_label"] for r in self.step_rows], dtype=np.float64)
-            action = shadow_actions(q_label, q_cmd, force_label, max_step_rad)
-            trusted = np.array([r["label_valid"] for r in self.step_rows], dtype=bool)
-            action_valid = trusted & np.append(trusted[1:], False)
-        else:
-            action = corrective_actions(q_ref, q_cmd, force, max_step_rad)
-            action_valid = np.zeros(n_steps, dtype=bool)
-            if n_steps >= MIN_TRANSITION_STEPS:
-                action_valid[:-1] = True
+        action = corrective_actions(q_ref, q_cmd, force, self.cfg.expert.max_policy_step)
+        action_valid = np.zeros(n_steps, dtype=bool)
+        if n_steps >= MIN_TRANSITION_STEPS:
+            action_valid[:-1] = True
 
         np.savez_compressed(
             tmp_dir / "steps.npz",
@@ -677,7 +598,7 @@ class ArenaSupervisor(Node):
             flags.append(f"failed:{final_st.failure_code}")
         if self.dropped_frames > 0:
             flags.append(f"dropped_frames:{self.dropped_frames}")
-        if n_steps < MIN_USABLE_STEPS:
+        if n_steps < self.cfg.supervisor.min_usable_steps:
             flags.append("too_short")
 
         (tmp_dir / "meta.json").write_text(
@@ -754,7 +675,6 @@ class ArenaSupervisor(Node):
         req.variation_seed = ep["variation_seed"]
         with self.lock:
             self.active_episode_id = ep["episode_id"]
-            self.active_episode = ep
             self.latest_status = None
             self.awaiting_start = True
         fut = self.start_cli.call_async(req)
@@ -788,14 +708,14 @@ class ArenaSupervisor(Node):
 
         time.sleep(sup.post_episode_settle)
         rclpy.spin_once(self, timeout_sec=sup.spin_step)
-        landed, _ = self._landed_bin()
+        landed = self._landed_bin()
         ok = (final_st.phase == ExecutorStatus.PHASE_DONE) and (landed == ep["target_bin"])
         return final_st, landed, ok, low_rtf_since
 
     def _write_schedule(self, split_dir: Path, schedule: list[dict[str, Any]]) -> None:
         """
         Purpose:    Saves schedule.json, and refuses to mix episodes of two different schedules in
-                    one folder, for example old recordings without variation and new ones with it.
+                    one folder, for example recordings with and without variation.
         Input:      split_dir Path, schedule list from build_schedule.
         Output:     None.
         Complexity: O(E) over scheduled episodes E.
@@ -819,20 +739,17 @@ class ArenaSupervisor(Node):
     def run(self) -> None:
         """
         Purpose:    Executes the scheduled train or eval run, saving each episode atomically and
-                    appending per-episode outcomes to summary.csv. Policy and DAgger rollouts go
-                    to <split>_policy and <split>_dagger, so they never mix with expert
-                    demonstrations.
+                    appending per-episode outcomes to summary.csv. Policy rollouts go to
+                    <split>_policy, so they never mix with expert demonstrations.
         Input:      None.
         Output:     None.
         Complexity: O(E * T) over episodes E and per-episode ticks T.
         Hazards:    RuntimeError when the folder holds another schedule, when
                     /control/start_episode is unavailable within timeout, or after
-                    max_consecutive_faults broken episodes in a row. Policy and DAgger mode need
-                    onnx_policy_client running, otherwise every episode times out.
+                    max_consecutive_faults broken episodes in a row.
         """
-        is_expert = self.args.mode == "expert"
-        suffix = "" if is_expert else f"_{self.args.mode}"
-        split_dir = Path(self.args.out_dir) / (self.args.split + suffix)
+        is_policy = self.args.mode == "policy"
+        split_dir = Path(self.args.out_dir) / (self.args.split + ("_policy" if is_policy else ""))
         split_dir.mkdir(parents=True, exist_ok=True)
         seed = TRAIN_SCHEDULE_SEED if self.args.split == "train" else EVAL_SCHEDULE_SEED
         varied = not self.args.no_variation
@@ -842,7 +759,7 @@ class ArenaSupervisor(Node):
             self.args.episodes_per_cell,
             seed,
             jitter_block=varied,
-            disturb_expert=varied and is_expert and self.args.split == "train",
+            disturb_expert=varied and not is_policy and self.args.split == "train",
         )
         self._write_schedule(split_dir, schedule)
 
@@ -853,7 +770,11 @@ class ArenaSupervisor(Node):
 
         csv_path = split_dir / "summary.csv"
         write_hdr = not csv_path.exists()
-        mode_const = MODE_CONSTANTS[self.args.mode]
+        mode_const = (
+            StartEpisode.Request.MODE_EXPERT
+            if self.args.mode == "expert"
+            else StartEpisode.Request.MODE_POLICY
+        )
 
         limit = len(schedule) if self.args.max_episodes <= ZERO_EPS else self.args.max_episodes
         low_rtf_since: float | None = None
@@ -926,7 +847,7 @@ def main() -> None:
     Hazards:    Propagates RuntimeError or exits with WATCHDOG_EXIT_CODE on sim faults.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=tuple(MODE_CONSTANTS), default="expert")
+    parser.add_argument("--mode", choices=("expert", "policy"), default="expert")
     parser.add_argument("--split", choices=("train", "eval"), default="train")
     parser.add_argument("--episodes-per-cell", type=int, default=DEFAULT_EPISODES_PER_CELL)
     parser.add_argument("--max-episodes", type=int, default=ZERO_EPS)

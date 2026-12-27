@@ -132,8 +132,9 @@ class MockPlant {
 
     /**
      * Purpose:    Projects the current finger gap and block height into a synthetic cam_side frame.
-     * Input:      stamp_s observation timestamp in s, inject_noise bool to add Gaussian pixel
-     * jitter. Output:     RawProbeSample compatible with HapticTracker::update_observation.
+     * Input:      stamp_s observation timestamp in s, inject_noise bool to add Gaussian
+     *             pixel jitter.
+     * Output:     RawProbeSample compatible with HapticTracker::update_observation.
      * Complexity: O(1) time, O(1) memory.
      * Hazards:    None.
      */
@@ -197,16 +198,14 @@ class MockPlant {
      */
     [[nodiscard]] BinId landed_bin() const noexcept { return landed_bin_; }
 
+  private:
     /**
-     * Purpose:    Reports whether the fingers currently hold the mystery block.
-     * Input:      None.
-     * Output:     bool.
-     * Complexity: O(1) time, O(1) memory.
+     * Purpose:    Moves the joints toward the trajectory with a first-order lag.
+     * Input:      dt_s and now_s double s.
+     * Output:     None.
+     * Complexity: O(log P) time, O(1) memory, P = trajectory points.
      * Hazards:    None.
      */
-    [[nodiscard]] bool holding_block() const noexcept { return holding_block_; }
-
-  private:
     void step_arm_servo(double dt_s, double now_s) {
         namespace mp = mock_plant_constants;
         const JointAngles q_ref = sample_trajectory(traj_, now_s - traj_start_s_);
@@ -216,6 +215,13 @@ class MockPlant {
         }
     }
 
+    /**
+     * Purpose:    Opens the fingers and drops a held block, into a bin when above one.
+     * Input:      dt_s double s, pad_pos (3,) double m.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
     void handle_open_release(double dt_s, const Eigen::Vector3d& pad_pos) {
         namespace mp = mock_plant_constants;
         fingers_m_[0] =
@@ -240,6 +246,13 @@ class MockPlant {
         }
     }
 
+    /**
+     * Purpose:    Compresses the held block and lets it slip when its weight beats the friction.
+     * Input:      dt_s double s, pad_pos (3,) double m, safe_force_n double N.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
     void update_held_block_physics(double dt_s, const Eigen::Vector3d& pad_pos,
                                    double safe_force_n) {
         namespace mp = mock_plant_constants;
@@ -270,6 +283,13 @@ class MockPlant {
         }
     }
 
+    /**
+     * Purpose:    Opens, closes or holds the fingers, depending on force and block distance.
+     * Input:      dt_s double s, pad_pos (3,) double m, safe_force_n double N.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
     void step_gripper_and_slip(double dt_s, const Eigen::Vector3d& pad_pos, double safe_force_n) {
         namespace mp = mock_plant_constants;
         const auto& ped_xy = cfg_.expert.pedestal_xy;

@@ -8,7 +8,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -68,7 +67,6 @@ static_assert(static_cast<std::uint8_t>(BinId::kUnknown) == ExecutorStatusMsg::C
 
 static_assert(static_cast<std::uint8_t>(ExecutionMode::kExpert) == ExecutorStatusMsg::MODE_EXPERT);
 static_assert(static_cast<std::uint8_t>(ExecutionMode::kPolicy) == ExecutorStatusMsg::MODE_POLICY);
-static_assert(static_cast<std::uint8_t>(ExecutionMode::kDagger) == ExecutorStatusMsg::MODE_DAGGER);
 
 static_assert(static_cast<std::uint8_t>(EpisodePhase::kIdle) == ExecutorStatusMsg::PHASE_IDLE);
 static_assert(static_cast<std::uint8_t>(EpisodePhase::kHoming) == ExecutorStatusMsg::PHASE_HOMING);
@@ -192,6 +190,26 @@ TEST(ContractsAndConfigTest, CoulombPhysicsViolationIsRejected) {
     cfg.probe_force = over_probe;
     cfg.soft_probe_max_force = over_probe;
     EXPECT_THROW(cfg.validate(), ContractViolationError);
+}
+
+/**
+ * Purpose:    Proves broken policy completion and expert path settings are refused.
+ * Input:      None.
+ * Output:     None.
+ * Complexity: O(n) time, O(n) memory, n = file size.
+ * Hazards:    None.
+ */
+TEST(ContractsAndConfigTest, InvalidPolicyCompletionAndPathSettingsAreRejected) {
+    const auto cfg = SystemConfig::from_yaml_file(VH_PARAMS_YAML_PATH);
+    auto past_last_rise = cfg;
+    past_last_rise.expert.policy_retreat_rise_idx = past_last_rise.expert.retreat_rise_steps;
+    EXPECT_THROW(past_last_rise.validate(), ContractViolationError);
+    auto no_sampling = cfg;
+    no_sampling.expert.path_sample_time = 0.0;
+    EXPECT_THROW(no_sampling.validate(), ContractViolationError);
+    auto tight_path_guard = cfg;
+    tight_path_guard.path_windup_guard = 0.0;
+    EXPECT_THROW(tight_path_guard.validate(), ContractViolationError);
 }
 
 /**

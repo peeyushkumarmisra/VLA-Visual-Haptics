@@ -8,7 +8,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cmath>
 #include <limits>
 
 #include "vh_control/core/haptic_tracker.hpp"
@@ -72,7 +71,6 @@ constexpr double kHalfOpenFingerM = 0.0020;
 constexpr double kOverMaxForceN = 9.5;
 constexpr double kHalfTickScale = 0.5;
 constexpr double kTwo = 2.0;
-constexpr double kFour = 4.0;
 constexpr double kFive = 5.0;
 constexpr double kStartT1S = 1.0;
 constexpr double kStartT2S = 2.0;
@@ -190,7 +188,7 @@ void verify_stiff_high_force_cooldown(const SystemConfig& cfg, HapticTracker& tr
  *             do not latch W0, whereas the first post-settle frame latches W0 and dy0.
  * Input:      tracker and cfg.
  * Output:     None.
- * Complexity: O(N) over contact_settle_ticks.
+ * Complexity: O(k) time, O(1) memory, k = finger_still_ticks.
  * Hazards:    None.
  */
 void verify_post_settle_latch(HapticTracker& tracker, const SystemConfig& cfg) {
@@ -245,7 +243,7 @@ void verify_occlusion_and_clipping_guards(HapticTracker& tracker, const SystemCo
  * Purpose:    Verifies Rule-A soft-block overgrip capping after a valid W0 latch.
  * Input:      cfg, tracker and shield.
  * Output:     None.
- * Complexity: O(N) over contact_settle_ticks.
+ * Complexity: O(k) time, O(1) memory, k = finger_still_ticks.
  * Hazards:    None.
  */
 void verify_soft_overgrip_cap(const SystemConfig& cfg, HapticTracker& tracker,

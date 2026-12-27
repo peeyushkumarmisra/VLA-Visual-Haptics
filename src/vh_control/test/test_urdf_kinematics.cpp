@@ -11,7 +11,6 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <string>
 
 #include "vh_control/core/system_config.hpp"
 #include "vh_control/core/urdf_kinematics.hpp"

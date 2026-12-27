@@ -2,7 +2,6 @@
  * expert_fsm.hpp
  * What:  Pure C++17 task-space expert demonstrator FSM with URDF IK waypoints, smooth cubic
  *        reference interpolation, causal W0 contact latching and single-retry slip re-grasp.
- *        In shadow mode the same steps only label a policy that drives the arm (DAgger).
  * Core:  ExpertFsm
  * Shell: None (pure logic; SimplexExecutorNode drives ticks and publishes ROS trajectories).
  */
@@ -13,7 +12,6 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -59,24 +57,10 @@ struct ExpertTickOutput {
     StiffnessClass decided_stiffness{StiffnessClass::kUnknown};
     MassClass decided_mass{MassClass::kUnknown};
     BinId decided_bin{BinId::kUnknown};
-    double eps_at_decision{0.0};
-    std::uint8_t regrasp_count{0};
-    JointAngles q_label{0.0, 0.0, 0.0, 0.0};
-    bool label_valid{false};
-};
-
-/** What the shadow expert sees while a policy drives the arm. */
-// TYPED
-struct ShadowInput {
-    JointAngles q_cmd{0.0, 0.0, 0.0, 0.0};
-    JointAngles q_measured{0.0, 0.0, 0.0, 0.0};
-    HapticSnapshot haptic{};
-    double requested_force_n{0.0};
-    double applied_force_n{0.0};
 };
 
 /**
- * One arm move: a clean cubic path plus a disturbance that fades in during the move and is steered
+ * One arm move: a clean cubic path plus a disturbance that fades in within rise_s and is steered
  * back to zero in settle_s after the clean path has ended.
  */
 // TYPED
@@ -86,6 +70,7 @@ struct ArmMove {
     JointAngles disturbance{0.0, 0.0, 0.0, 0.0};
     double duration_s{0.0};
     double settle_s{0.0};
+    double rise_s{0.0};
 
     /**
      * Purpose:    Returns the clean pose the expert wants at one moment.
@@ -95,15 +80,6 @@ struct ArmMove {
      * Hazards:    None.
      */
     [[nodiscard]] JointAngles clean_pose(double elapsed_s) const;
-
-    /**
-     * Purpose:    Finds how far along the clean path a pose is, as the time of the closest point.
-     * Input:      q (4,) double rad.
-     * Output:     double s in [0, duration_s].
-     * Complexity: O(1) time, O(1) memory. The path is a straight line in joint space.
-     * Hazards:    Returns duration_s when start and goal are the same pose.
-     */
-    [[nodiscard]] double closest_time(const JointAngles& q) const;
 
     /**
      * Purpose:    Returns the executed state, clean path plus weighted disturbance.
@@ -116,12 +92,12 @@ struct ArmMove {
 
     /**
      * Purpose:    Samples the executed path as controller waypoints, start and end included.
-     * Input:      None.
+     * Input:      sample_s double s between waypoints, > 0.
      * Output:     vector of TrajectoryWaypoint from 0 s to duration_s + settle_s.
      * Complexity: O(P) time and memory, P = waypoints.
-     * Hazards:    None.
+     * Hazards:    ContractViolationError unless sample_s is positive.
      */
-    [[nodiscard]] std::vector<TrajectoryWaypoint> sample_path() const;
+    [[nodiscard]] std::vector<TrajectoryWaypoint> sample_path(double sample_s) const;
 };
 
 /**
@@ -151,8 +127,7 @@ class ExpertFsm {
 
     /**
      * Purpose:    Begins a new scripted expert episode without accepting any ground-truth physics.
-     * Input:      episode_id uint32, monotonic episode tag.
-     *             prompt_id PromptId, sorting instruction for this episode.
+     * Input:      prompt_id PromptId, sorting instruction for this episode.
      *             q_measured JointAngles, current measured 4-DOF arm pose in rad.
      *             now_s double, current monotonic time in s.
      *             block_xy_m PlanarXY, where the block stands in m.
@@ -162,8 +137,8 @@ class ExpertFsm {
      * Hazards:    ContractViolationError when already active, prompt is invalid, inputs are NaN or
      *             the block is out of reach. The FSM keeps its old state in that case.
      */
-    void start_episode(std::uint32_t episode_id, PromptId prompt_id, const JointAngles& q_measured,
-                       double now_s, const PlanarXY& block_xy_m, std::uint32_t variation_seed);
+    void start_episode(PromptId prompt_id, const JointAngles& q_measured, double now_s,
+                       const PlanarXY& block_xy_m, std::uint32_t variation_seed);
 
     /**
      * Purpose:    Advances the expert state machine by one 50 Hz tick and evaluates the smooth
@@ -179,37 +154,6 @@ class ExpertFsm {
                                         const HapticSnapshot& haptic);
 
     /**
-     * Purpose:    Turns a just started episode into a shadow: the arm is home, a policy drives it
-     *             and the expert only labels. Steps then advance by arm pose, force and touch.
-     * Input:      q_start (4,) double rad, pose where the policy takes over.
-     *             now_s double, current time in s.
-     * Output:     None.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    ContractViolationError unless start_episode was called just before.
-     */
-    void begin_shadow(const JointAngles& q_start, double now_s);
-
-    /**
-     * Purpose:    Advances the shadow by one 50 Hz tick and labels the current state.
-     * Input:      now_s double in s, input ShadowInput with commanded pose, touch and forces.
-     * Output:     ExpertTickOutput. q_label is the pose wanted one policy period ahead,
-     *             requested_force_n the wanted force, q_ref_smooth the closest clean pose.
-     * Complexity: O(1) time (bounded by max_fsm_transitions_per_tick), O(1) amortized memory.
-     * Hazards:    ContractViolationError on NaN/Inf or without begin_shadow. label_valid stays
-     *             false once the block is lost, and while opening for a re-grasp would drop it.
-     */
-    [[nodiscard]] ExpertTickOutput tick_shadow(double now_s, const ShadowInput& input);
-
-    /**
-     * Purpose:    Ends the active episode, so that the next one can start.
-     * Input:      None.
-     * Output:     None.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    None.
-     */
-    void stop() noexcept;
-
-    /**
      * Purpose:    Returns the current episode phase.
      * Input:      None.
      * Output:     EpisodePhase.
@@ -217,24 +161,6 @@ class ExpertFsm {
      * Hazards:    None.
      */
     [[nodiscard]] EpisodePhase phase() const noexcept { return phase_; }
-
-    /**
-     * Purpose:    Returns the active or most recent episode identifier.
-     * Input:      None.
-     * Output:     uint32 episode id.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    None.
-     */
-    [[nodiscard]] std::uint32_t episode_id() const noexcept { return episode_id_; }
-
-    /**
-     * Purpose:    Returns the active or most recent sorting prompt identifier.
-     * Input:      None.
-     * Output:     PromptId.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    None.
-     */
-    [[nodiscard]] PromptId prompt_id() const noexcept { return prompt_id_; }
 
     /**
      * Purpose:    Returns the arena joint waypoints of the current episode.
@@ -273,6 +199,7 @@ class ExpertFsm {
     [[nodiscard]] BinId decided_bin() const noexcept { return decided_bin_; }
 
   private:
+    /** One queued step: on_start runs once, on_tick returns true when the step is done. */
     struct StepAction {
         std::string label;
         std::function<void(double)> on_start;
@@ -280,40 +207,211 @@ class ExpertFsm {
         double timeout_s{0.0};
     };
 
+    /**
+     * Purpose:    Solves every arena waypoint for the nominal block position.
+     * Input:      cfg SystemConfig, kin UrdfKinematics.
+     * Output:     ExpertWaypoints, checked against floor and joint-limit margin.
+     * Complexity: O(I * W) IK iterations I over waypoints W.
+     * Hazards:    ContractViolationError when a waypoint is out of reach or unsafe.
+     */
     [[nodiscard]] static ExpertWaypoints solve_arena_waypoints(const SystemConfig& cfg,
                                                                const UrdfKinematics& kin);
+
+    /**
+     * Purpose:    Solves the four waypoints above one block position.
+     * Input:      cfg SystemConfig, kin UrdfKinematics, block_xy_m PlanarXY m.
+     * Output:     None, fills pregrasp, grasp, lift and carry of wp.
+     * Complexity: O(I) IK iterations.
+     * Hazards:    ContractViolationError when the block is out of reach.
+     */
     static void solve_block_waypoints(const SystemConfig& cfg, const UrdfKinematics& kin,
                                       const PlanarXY& block_xy_m, ExpertWaypoints* wp);
+
+    /**
+     * Purpose:    Draws one random offset per joint from the episode seed.
+     * Input:      max_rad double rad, largest offset.
+     * Output:     (4,) double rad, zeros for seed 0 or max_rad <= 0.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    Advances variation_rng_, so the call order is part of the result.
+     */
     [[nodiscard]] JointAngles draw_offsets(double max_rad);
+
+    /**
+     * Purpose:    Starts a clean cubic move with an optional seeded disturbance.
+     * Input:      start and goal (4,) double rad, duration_s double s, disturb_max_rad double rad,
+     *             now_s double s.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
     void begin_move(const JointAngles& start, const JointAngles& goal, double duration_s,
                     double disturb_max_rad, double now_s);
 
+    /**
+     * Purpose:    Switches the phase and queues its steps.
+     * Input:      next_phase EpisodePhase.
+     * Output:     None.
+     * Complexity: O(S) time and memory, S = queued steps.
+     * Hazards:    None.
+     */
     void enter_phase(EpisodePhase next_phase);
+
+    /**
+     * Purpose:    Queues reference reset, open gripper and the move home.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    None.
+     */
     void queue_homing_steps();
+
+    /**
+     * Purpose:    Queues the moves above and down to the block.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    None.
+     */
     void queue_approach_steps();
+
+    /**
+     * Purpose:    Queues contact, W0 latch, squeeze and strain measurement.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    None.
+     */
     void queue_pinch_probe_steps();
+
+    /**
+     * Purpose:    Queues the test lift with slip monitoring, on a retry after a firmer re-grasp.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    None.
+     */
     void queue_micro_lift_steps();
+
+    /**
+     * Purpose:    Queues carry grip, raise, swing and lowering into the decided bin.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    None.
+     */
     void queue_carry_steps();
+
+    /**
+     * Purpose:    Queues opening the gripper above the bin.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    None.
+     */
     void queue_release_steps();
+
+    /**
+     * Purpose:    Queues the rise out of the bin and the way home.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(R) time and memory, R = kRetreatRiseSteps.
+     * Hazards:    None.
+     */
     void queue_retreat_steps();
+
+    /**
+     * Purpose:    Picks the next phase and decides mass and bin after the test lift.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(S) time and memory, S = queued steps.
+     * Hazards:    None.
+     */
     void on_phase_complete();
+
+    /**
+     * Purpose:    Runs the front step once and removes it when done.
+     * Input:      now_s double s, q_measured (4,) double rad.
+     * Output:     bool, true when the next step may run in the same tick.
+     * Complexity: O(1) time, O(1) amortized memory.
+     * Hazards:    Fails the episode when the step exceeds its timeout.
+     */
     [[nodiscard]] bool run_single_fsm_step(double now_s, const JointAngles& q_measured);
+
+    /**
+     * Purpose:    Runs steps until one needs more time.
+     * Input:      now_s double s, q_measured (4,) double rad.
+     * Output:     None.
+     * Complexity: O(G) time, G = max_fsm_transitions_per_tick.
+     * Hazards:    None.
+     */
     void advance_fsm_queue(double now_s, const JointAngles& q_measured);
+
+    /**
+     * Purpose:    Ends the episode as failed, opens the gripper and moves home.
+     * Input:      code string, q_measured (4,) double rad, now_s double s.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
     void fail_episode(const std::string& code, const JointAngles& q_measured, double now_s);
-    [[nodiscard]] double move_time_s(double now_s) const;
-    [[nodiscard]] bool shadow_move_done(double relax_s, bool must_reach);
-    [[nodiscard]] bool shadow_force_met() const;
-    [[nodiscard]] std::string shadow_loss_code() const;
-    [[nodiscard]] bool opening_would_drop_block() const;
+
+    /**
+     * Purpose:    Finds the largest joint difference between two poses.
+     * Input:      a and b (4,) double rad.
+     * Output:     double rad.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
     [[nodiscard]] static double max_joint_error(const JointAngles& a, const JointAngles& b);
 
+    /**
+     * Purpose:    Builds a step that moves the arm and waits until it arrives.
+     * Input:      label string, goal (4,) double rad, base_duration_s double s,
+     *             disturb_max_rad double rad, abort_on_slip bool,
+     *             must_reach bool, false goes on after the relax time.
+     * Output:     StepAction.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    The step keeps a pointer to this FSM.
+     */
     [[nodiscard]] StepAction make_arm_step(const std::string& label, const JointAngles& goal,
                                            double base_duration_s, double disturb_max_rad = 0.0,
                                            bool abort_on_slip = false, bool must_reach = true);
+
+    /**
+     * Purpose:    Builds a step that sets the requested grip force.
+     * Input:      label string, force_n double N.
+     * Output:     StepAction.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    The step keeps a pointer to this FSM.
+     */
     [[nodiscard]] StepAction make_grip_step(const std::string& label, double force_n);
+
+    /**
+     * Purpose:    Builds a step that waits a scaled time.
+     * Input:      label string, duration_s double s, abort_on_slip bool.
+     * Output:     StepAction.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    The step keeps a pointer to this FSM.
+     */
     [[nodiscard]] StepAction make_wait_step(const std::string& label, double duration_s,
                                             bool abort_on_slip = false);
+
+    /**
+     * Purpose:    Builds a step that waits until W0 is latched.
+     * Input:      None.
+     * Output:     StepAction.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    The step keeps a pointer to this FSM.
+     */
     [[nodiscard]] StepAction make_wait_latch_step();
+
+    /**
+     * Purpose:    Builds a step that averages the strain and decides soft or stiff.
+     * Input:      None.
+     * Output:     StepAction.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    The step keeps a pointer to this FSM.
+     */
     [[nodiscard]] StepAction make_measure_stiffness_step();
 
     SystemConfig cfg_;
@@ -325,7 +423,6 @@ class ExpertFsm {
     double motion_time_scale_{0.0};
     double joint_tolerance_rad_{0.0};
 
-    std::uint32_t episode_id_{0};
     PromptId prompt_id_{PromptId::kStiff0};
     EpisodePhase phase_{EpisodePhase::kIdle};
     std::deque<StepAction> steps_;
@@ -341,17 +438,11 @@ class ExpertFsm {
     double move_start_s_{0.0};
     bool move_interpolating_{false};
 
-    bool shadow_{false};
-    ShadowInput shadow_input_{};
-    double progress_s_{0.0};
-    std::optional<double> path_end_since_s_;
-
     bool tick_emit_traj_{false};
     bool tick_clear_ref_{false};
     double requested_force_n_{0.0};
 
     std::vector<double> eps_samples_;
-    double eps_at_decision_{0.0};
     bool monitoring_slip_{false};
     bool slip_detected_in_lift_{false};
     std::uint8_t regrasp_count_{0};

@@ -2,7 +2,7 @@
 test_contracts.py
 What:  Checks that params.yaml loads with tunable and fixed splits and broken configs fail.
 Core:  none
-Shell: TestStep1Contracts
+Shell: TestContracts
 """
 
 import tempfile
@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 PARAMS_PATH = REPO_ROOT / "params.yaml"
 
 
-class TestStep1Contracts(unittest.TestCase):
+class TestContracts(unittest.TestCase):
     def test_valid_params_loads_tunable_and_fixed_and_routes_prompts(self) -> None:
         """
         Purpose:    Proves root params.yaml loads every tunable and fixed section and routes all

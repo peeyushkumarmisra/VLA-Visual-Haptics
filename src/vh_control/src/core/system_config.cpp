@@ -476,11 +476,16 @@ ExpertSpec load_expert_spec(const FlatYamlMap& leaves, std::string_view ex_tun,
     exp.policy_action_timeout = req_double(leaves, ex_tun, "policy_action_timeout");
     exp.policy_home_time = req_double(leaves, ex_tun, "policy_home_time");
     exp.policy_done_tol = req_double(leaves, ex_tun, "policy_done_tol");
+    exp.policy_route_yaw_fraction = req_double(leaves, ex_tun, "policy_route_yaw_fraction");
+    exp.policy_center_yaw_scale = req_double(leaves, ex_tun, "policy_center_yaw_scale");
+    exp.policy_retreat_rise_idx = req_int(leaves, ex_tun, "policy_retreat_rise_idx");
     exp.home_jitter_max = req_double(leaves, ex_tun, "home_jitter_max");
     exp.disturb_approach_max = req_double(leaves, ex_tun, "disturb_approach_max");
     exp.disturb_grasp_max = req_double(leaves, ex_tun, "disturb_grasp_max");
     exp.disturb_carry_max = req_double(leaves, ex_tun, "disturb_carry_max");
     exp.disturb_settle_time = req_double(leaves, ex_tun, "disturb_settle_time");
+    exp.disturb_rise_fraction = req_double(leaves, ex_tun, "disturb_rise_fraction");
+    exp.path_sample_time = req_double(leaves, ex_tun, "path_sample_time");
 
     exp.max_regrasps = req_int(leaves, ex_fix, "max_regrasps");
     exp.max_fsm_transitions_per_tick = req_int(leaves, ex_fix, "max_fsm_transitions_per_tick");
@@ -612,12 +617,22 @@ void SystemConfig::validate() const {
                   expert.min_eps_samples > 0 && expert.max_regrasps >= 0 &&
                   expert.max_fsm_transitions_per_tick > 0 && expert.policy_action_timeout > 0.0,
               "Invalid ExpertSpec settings in params.yaml");
-    invariant(windup_guard > 0.0 && joint_limit_margin >= 0.0 && expert.max_policy_step > 0.0,
-              "windup_guard and max_policy_step must be > 0, joint_limit_margin must be >= 0");
+    invariant(windup_guard > 0.0 && path_windup_guard >= windup_guard &&
+                  joint_limit_margin >= 0.0 && expert.max_policy_step > 0.0,
+              "windup_guard and max_policy_step must be > 0, path_windup_guard >= windup_guard "
+              "and joint_limit_margin >= 0");
+    invariant(expert.policy_route_yaw_fraction > 0.0 && expert.policy_route_yaw_fraction <= 1.0 &&
+                  expert.policy_center_yaw_scale > 0.0 && expert.policy_retreat_rise_idx >= 0 &&
+                  expert.policy_retreat_rise_idx < expert.retreat_rise_steps,
+              "policy_route_yaw_fraction must be in (0, 1], policy_center_yaw_scale > 0 and "
+              "policy_retreat_rise_idx an entry of retreat_rise_z");
     invariant(expert.home_jitter_max >= 0.0 && expert.disturb_approach_max >= 0.0 &&
                   expert.disturb_grasp_max >= 0.0 && expert.disturb_carry_max >= 0.0 &&
                   expert.disturb_settle_time > 0.0,
               "Jitter and disturbance sizes must be >= 0 and disturb_settle_time must be > 0");
+    invariant(expert.disturb_rise_fraction > 0.0 && expert.disturb_rise_fraction <= 1.0 &&
+                  expert.path_sample_time > 0.0,
+              "disturb_rise_fraction must be in (0, 1] and path_sample_time must be > 0");
     invariant(perception.tile_width > 0 && perception.tile_height > 0 &&
                   perception.tile_width == contact_faces * perception.tile_height,
               "Stacked camera tiles must form a square VLA canvas");
@@ -643,7 +658,6 @@ SystemConfig SystemConfig::from_yaml_text(std::string_view yaml_text) {
     cfg.arm_dof = req_int(leaves, sh_f, "arm_dof");
     cfg.finger_dof = req_int(leaves, sh_f, "finger_dof");
     cfg.spatial_xy_dim = req_int(leaves, sh_f, "spatial_xy_dim");
-    cfg.spatial_xyz_dim = req_int(leaves, sh_f, "spatial_xyz_dim");
     cfg.light_hold_margin = req_double(leaves, sh_f, "light_hold_margin");
     cfg.heavy_slip_margin = req_double(leaves, sh_f, "heavy_slip_margin");
     cfg.regrasp_hold_margin = req_double(leaves, sh_f, "regrasp_hold_margin");
@@ -680,6 +694,7 @@ SystemConfig SystemConfig::from_yaml_text(std::string_view yaml_text) {
     cfg.joint_limit_margin = req_double(leaves, ex_t, "joint_limit_margin");
     cfg.workspace_floor_z = req_double(leaves, ex_f, "workspace_floor_z");
     cfg.floor_near_table_margin = req_double(leaves, ex_f, "floor_near_table_margin");
+    cfg.path_windup_guard = req_double(leaves, ex_f, "path_windup_guard");
     cfg.carry_z = req_double(leaves, ex_f, "carry_z");
     cfg.carry_yaw = req_double(leaves, ex_f, "carry_yaw");
     cfg.pose_home = req_double_array<kArmDof>(leaves, ex_f, "pose_home");
@@ -716,19 +731,19 @@ SystemConfig SystemConfig::from_yaml_text(std::string_view yaml_text) {
         const std::string axis_str = req_string(leaves, p_sec, "axis");
         const std::string s_cls = req_string(leaves, p_sec, "special_class");
         const std::string s_bin = req_string(leaves, p_sec, "special_bin");
-        const std::string text = trim(req_string(leaves, p_sec, "text"));
         invariant(axis_str == "STIFFNESS" || axis_str == "MASS",
                   join_msg({p_sec, ".axis invalid: ", axis_str}));
         invariant(s_bin == "BLUE" || s_bin == "RED",
                   join_msg({p_sec, ".special_bin invalid: ", s_bin}));
-        invariant(!text.empty(), join_msg({p_sec, ".text cannot be empty"}));
+        invariant(!trim(req_string(leaves, p_sec, "text")).empty(),
+                  join_msg({p_sec, ".text cannot be empty"}));
         const SortingAxis axis =
             (axis_str == "STIFFNESS") ? SortingAxis::kStiffness : SortingAxis::kMass;
         invariant((axis == SortingAxis::kStiffness && (s_cls == "SOFT" || s_cls == "STIFF")) ||
                       (axis == SortingAxis::kMass && (s_cls == "LIGHT" || s_cls == "HEAVY")),
                   join_msg({p_sec, ".special_class invalid: ", s_cls}));
         cfg.prompts[static_cast<std::size_t>(pid)] =
-            PromptRuleSpec{pid, axis, s_cls, (s_bin == "BLUE") ? BinId::kBlue : BinId::kRed, text};
+            PromptRuleSpec{axis, s_cls, (s_bin == "BLUE") ? BinId::kBlue : BinId::kRed};
     }
 
     cfg.validate();

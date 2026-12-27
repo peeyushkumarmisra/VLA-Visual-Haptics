@@ -155,11 +155,10 @@ class ShieldRule(IntEnum):
 
 # TYPED
 class ExecutionMode(IntEnum):
-    """Who drives the arm: expert, trained policy, or policy with a labelling expert (DAGGER)."""
+    """Who drives the arm: the scripted expert or the trained policy."""
 
     EXPERT = 0
     POLICY = 1
-    DAGGER = 2
 
 
 # TYPED
@@ -622,8 +621,14 @@ class SupervisorSpec:
     low_rtf_max_duration: float
     max_consecutive_faults: int
     min_tokenizer_bound: float
-    label_block_shift_max: float
     action_limit_margin: float
+    action_bound_percentile: float
+    disturbed_step: float
+    min_grasp_spread: float
+    min_usable_steps: int
+    gz_remove_timeout_ms: int
+    gz_create_timeout_ms: int
+    gz_create_cli_timeout: float
     spawn_jitter_xy: float
     spawn_xyz: tuple[float, ...]
     arm_axis_xy: tuple[float, ...]
@@ -656,6 +661,8 @@ class MlSpec:
     precise_bn_batches: int
     brightness_jitter: float
     contrast_jitter: float
+    route_onset_dq1: float
+    homing_boundary_dq: float
     state_noise_std: tuple[float, ...]
     num_frames: int
     num_bins: int
@@ -868,8 +875,14 @@ def _build_supervisor_spec(
         low_rtf_max_duration=_float(sup_tun, "low_rtf_max_duration", t_sec),
         max_consecutive_faults=_int(sup_tun, "max_consecutive_faults", t_sec),
         min_tokenizer_bound=_float(sup_tun, "min_tokenizer_bound", t_sec),
-        label_block_shift_max=_float(sup_tun, "label_block_shift_max", t_sec),
         action_limit_margin=_float(sup_tun, "action_limit_margin", t_sec),
+        action_bound_percentile=_float(sup_tun, "action_bound_percentile", t_sec),
+        disturbed_step=_float(sup_tun, "disturbed_step", t_sec),
+        min_grasp_spread=_float(sup_tun, "min_grasp_spread", t_sec),
+        min_usable_steps=_int(sup_tun, "min_usable_steps", t_sec),
+        gz_remove_timeout_ms=_int(sup_tun, "gz_remove_timeout_ms", t_sec),
+        gz_create_timeout_ms=_int(sup_tun, "gz_create_timeout_ms", t_sec),
+        gz_create_cli_timeout=_float(sup_tun, "gz_create_cli_timeout", t_sec),
         spawn_jitter_xy=_float(sup_tun, "spawn_jitter_xy", t_sec),
         spawn_xyz=_float_list(sup_fix, "spawn_xyz", f_sec, xyz_dim),
         arm_axis_xy=_float_list(sup_fix, "arm_axis_xy", f_sec, xy_dim),
@@ -912,6 +925,8 @@ def _build_ml_spec(ml_tun: Mapping[str, Any], ml_fix: Mapping[str, Any]) -> MlSp
         precise_bn_batches=_int(ml_tun, "precise_bn_batches", t_sec),
         brightness_jitter=_float(ml_tun, "brightness_jitter", t_sec),
         contrast_jitter=_float(ml_tun, "contrast_jitter", t_sec),
+        route_onset_dq1=_float(ml_tun, "route_onset_dq1", t_sec),
+        homing_boundary_dq=_float(ml_tun, "homing_boundary_dq", t_sec),
         state_noise_std=_float_list(ml_tun, "state_noise_std", t_sec, state_dim),
         num_frames=_int(ml_fix, "num_frames", f_sec),
         num_bins=_int(ml_fix, "num_bins", f_sec),

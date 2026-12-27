@@ -10,7 +10,6 @@
 
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -352,8 +351,8 @@ class UrdfKinematics {
      * Output:     ProjectedArmCommand, safe pose in rad and which limits acted.
      * Complexity: O(d) time, O(1) memory, d = chain depth.
      * Hazards:    ContractViolationError on NaN, Inf, non-positive guard/floor margin, a limit
-     *             margin that leaves no joint range or non-4-DOF chain. Below workspace_floor_z_m,
-     * only upward recovery commands pass.
+     *             margin that leaves no joint range or non-4-DOF chain. Below
+     *             workspace_floor_z_m, only upward recovery commands pass.
      */
     [[nodiscard]] ProjectedArmCommand project_arm_command(
         const JointAngles& q_desired, const JointAngles& q_cmd_prev, const JointAngles& q_measured,
@@ -372,8 +371,6 @@ class UrdfKinematics {
   private:
     /** One link of the flattened tree, with the joint that connects it to its parent. */
     struct CompiledNode {
-        std::string link_name;
-        std::string joint_name;
         int parent_index{-1};
         JointKind kind{JointKind::kFixed};
         int active_dof_index{-1};
