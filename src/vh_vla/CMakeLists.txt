@@ -12,17 +12,15 @@ find_package(ament_cmake_python REQUIRED)
 ament_python_install_package(${PROJECT_NAME})
 
 # --- Scripts ---
-# file(CHMOD) resolves relative paths against the build folder, so they must be absolute
-file(
-    CHMOD
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/arena_supervisor.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_dataset.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/onnx_policy_client.py"
-    PERMISSIONS
-        OWNER_READ OWNER_WRITE OWNER_EXECUTE
-        GROUP_READ GROUP_EXECUTE
-        WORLD_READ WORLD_EXECUTE
-)
+# ros2 run needs executable scripts; files on a Windows drive already are, but refuse chmod in
+# the container, so only a script that is not executable yet is changed
+foreach(script arena_supervisor audit_dataset onnx_policy_client)
+    execute_process(
+        COMMAND sh -c "test -x \"$1\" || chmod a+x \"$1\"" sh
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${script}.py"
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+endforeach()
 
 # --- Install ---
 install(

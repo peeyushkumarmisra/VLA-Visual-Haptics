@@ -642,7 +642,8 @@ bool UrdfKinematics::is_in_carry_zone(const JointAngles& q, double carry_z_m,
 
 JointAngles UrdfKinematics::clamp_windup_and_limits(const JointAngles& q_in,
                                                     const JointAngles& q_measured,
-                                                    double windup_guard_rad, bool* windup_clamped,
+                                                    double windup_guard_rad,
+                                                    double limit_margin_rad, bool* windup_clamped,
                                                     bool* limit_clamped) const {
     JointAngles out{};
     for (std::size_t j = 0; j < kArmDof; ++j) {
@@ -652,8 +653,8 @@ JointAngles UrdfKinematics::clamp_windup_and_limits(const JointAngles& q_in,
         if (windup_clamped != nullptr && std::abs(after_windup - q_in[j]) > kClampDetectEps) {
             *windup_clamped = true;
         }
-        const double after_lim =
-            std::clamp(after_windup, joint_limits_[j].low, joint_limits_[j].high);
+        const double after_lim = std::clamp(after_windup, joint_limits_[j].low + limit_margin_rad,
+                                            joint_limits_[j].high - limit_margin_rad);
         if (limit_clamped != nullptr && std::abs(after_lim - after_windup) > kClampDetectEps) {
             *limit_clamped = true;
         }
@@ -664,7 +665,8 @@ JointAngles UrdfKinematics::clamp_windup_and_limits(const JointAngles& q_in,
 
 ProjectedArmCommand UrdfKinematics::project_arm_command(
     const JointAngles& q_desired, const JointAngles& q_cmd_prev, const JointAngles& q_measured,
-    double windup_guard_rad, double workspace_floor_z_m, double floor_near_table_margin_m) const {
+    double windup_guard_rad, double workspace_floor_z_m, double floor_near_table_margin_m,
+    double joint_limit_margin_rad) const {
     // CONTRACT
     invariant(num_dof() == kArmDof, "4-DOF project_arm_command() requires a 4-DOF active chain");
     require_joint_angles(q_desired, "q_desired");
@@ -674,11 +676,18 @@ ProjectedArmCommand UrdfKinematics::project_arm_command(
     require_finite(workspace_floor_z_m, "workspace_floor_z_m");
     require_finite(floor_near_table_margin_m, "floor_near_table_margin_m");
     invariant(windup_guard_rad > 0.0, "windup_guard_rad must be > 0");
+    require_finite(joint_limit_margin_rad, "joint_limit_margin_rad");
     invariant(floor_near_table_margin_m > 0.0, "floor_near_table_margin_m must be > 0");
+    for (const Interval& lim : joint_limits_) {
+        invariant(joint_limit_margin_rad >= 0.0 &&
+                      lim.low + joint_limit_margin_rad < lim.high - joint_limit_margin_rad,
+                  "joint_limit_margin_rad must be >= 0 and leave a usable joint range");
+    }
 
     ProjectedArmCommand res;
-    const JointAngles q_cand = clamp_windup_and_limits(
-        q_desired, q_measured, windup_guard_rad, &res.windup_clamped, &res.joint_limit_clamped);
+    const JointAngles q_cand =
+        clamp_windup_and_limits(q_desired, q_measured, windup_guard_rad, joint_limit_margin_rad,
+                                &res.windup_clamped, &res.joint_limit_clamped);
     const double cand_tip_z = tip_z(q_cand);
     if (cand_tip_z >= workspace_floor_z_m) {
         res.q_safe = q_cand;
@@ -686,8 +695,8 @@ ProjectedArmCommand UrdfKinematics::project_arm_command(
         return res;
     }
 
-    const JointAngles q_prev_safe =
-        clamp_windup_and_limits(q_cmd_prev, q_measured, windup_guard_rad, nullptr, nullptr);
+    const JointAngles q_prev_safe = clamp_windup_and_limits(
+        q_cmd_prev, q_measured, windup_guard_rad, joint_limit_margin_rad, nullptr, nullptr);
     const double prev_tip_z = tip_z(q_prev_safe);
 
     if (prev_tip_z < workspace_floor_z_m && cand_tip_z > prev_tip_z) {

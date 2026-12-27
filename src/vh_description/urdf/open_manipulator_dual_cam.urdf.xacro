@@ -15,10 +15,10 @@
     <xacro:property name="img_height_px"   value="224"/>
     <xacro:property name="cam_rate_hz"     value="30"/>
 
-    <!-- cam_side: sees 140 x 70 mm around the block -->
-    <xacro:property name="side_hfov_rad"   value="0.4"/>
+    <!-- cam_side: sees 154 x 77 mm, room for a block that is moved by 10 mm -->
+    <xacro:property name="side_hfov_rad"   value="0.44"/>
     <xacro:property name="spawn_x_m"       value="0.20"/>
-    <xacro:property name="side_standoff_m" value="0.345"/> <!-- 0.140 / (2 * tan(0.2)) -->
+    <xacro:property name="side_standoff_m" value="0.345"/> <!-- 0.154 / (2 * tan(0.22)) -->
     <xacro:property name="side_height_m"   value="0.0325"/>
 
     <!-- cam_top: sees the pedestal and both bins -->

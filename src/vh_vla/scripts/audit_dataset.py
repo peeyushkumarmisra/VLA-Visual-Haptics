@@ -2,8 +2,9 @@
 """
 audit_dataset.py
 What:  Post-collection dataset quality gate verifying atomic completion, PNG/step count parity,
-       finite action targets, Rule-A soft-overgrip compliance and computing 256-bin action bounds.
-Core:  audit_split
+       finite action targets, Rule-A soft-overgrip compliance, data variety and computing
+       256-bin action bounds.
+Core:  audit_split, _report_variety
 Shell: main (CLI argument parsing, params.yaml loading, JSON report write)
 """
 
@@ -16,13 +17,17 @@ import logging
 from pathlib import Path
 
 import numpy as np
-from vh_vla.core.contracts import SystemConfig, invariant
+from vh_vla.core.contracts import EpisodePhase, SystemConfig, invariant
+from vh_vla.ml.tokenizer_and_data import is_usable_episode
 
 LOGGER = logging.getLogger(__name__)
 JOINT_NAMES = ("dq1_rad", "dq2_rad", "dq3_rad", "dq4_rad")
 RULE_A_TOLERANCE_N = 1.0e-6
 ACTION_BOUND_PERCENTILE = 99.9
 LIMIT_ROUND_DIGITS = 5
+PERCENT = 100.0
+DISTURBED_STEP_RAD = 0.02
+MIN_GRASP_SPREAD_RAD = 1.0e-4
 JSON_INDENT = 2
 
 
@@ -41,6 +46,30 @@ def _default_params_yaml() -> Path:
     return Path("params.yaml")
 
 
+def _report_variety(grasp_poses: list[np.ndarray], offsets: list[np.ndarray]) -> None:
+    """
+    Purpose:    Reports how much the recordings differ from each other. A model trained on
+                identical paths never sees how to correct an error.
+    Input:      grasp_poses list of (dof,) executed poses in rad when the gripper starts to close,
+                offsets list of (T, dof) executed minus clean pose in rad.
+    Output:     None (logs the spread and warns when there is none).
+    Complexity: O(E * T) in episodes E and per-episode steps T.
+    Hazards:    None.
+    """
+    spread = np.std(np.array(grasp_poses), axis=0) if grasp_poses else np.zeros(1)
+    disturbed = np.max(np.abs(np.concatenate(offsets, axis=0)), axis=1) > DISTURBED_STEP_RAD
+    LOGGER.info(
+        "  Spread of the grasp pose: %s rad | Disturbed steps: %.1f%%",
+        np.array2string(spread, precision=4),
+        PERCENT * float(np.mean(disturbed)),
+    )
+    if float(np.max(spread)) < MIN_GRASP_SPREAD_RAD:
+        LOGGER.warning(
+            "  WARNING: every episode grasps at the same pose, so the data show no corrections. "
+            "Record again without --no-variation."
+        )
+
+
 def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
     """
     Purpose:    Audits all recorded episodes inside split_dir for crash remnants, finite targets
@@ -49,6 +78,7 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
     Output:     None (logs summary and optionally writes split_dir/action_limits.json).
     Complexity: O(E * T) in episodes E and per-episode steps T.
     Hazards:    ContractViolationError on crash folders, missing episodes, NaN or Rule-A violation.
+                Recordings without q_ref count as undisturbed.
     """
     # NEGATIVE SPACE
     tmp_dirs = list(split_dir.glob(".tmp_episode_*"))
@@ -61,6 +91,8 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
     usable_dq: list[np.ndarray] = []
     cell_counts: dict[tuple[str, str, str], int] = collections.Counter()
     usable_count = 0
+    grasp_poses: list[np.ndarray] = []
+    offsets: list[np.ndarray] = []
 
     for ep_dir in ep_dirs:
         meta = json.loads((ep_dir / "meta.json").read_text(encoding="utf-8"))
@@ -71,7 +103,7 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
             len(frames) == int(meta["num_steps"]),
             f"{ep_dir.name}: PNG count {len(frames)} != num_steps {meta['num_steps']}",
         )
-        if not res["success"] or meta["flags"]:
+        if not is_usable_episode(meta, res):
             continue
 
         info = meta["episode"]
@@ -88,6 +120,12 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
             )
 
         usable_dq.append(act[:, :arm_dof])
+        q_cmd = steps["q_cmd"]
+        q_ref = steps["q_ref"] if "q_ref" in steps.files else q_cmd
+        offsets.append(q_cmd - q_ref)
+        probing = np.flatnonzero(steps["phase"] == int(EpisodePhase.PINCH_PROBE))
+        if probing.size > 0:
+            grasp_poses.append(q_cmd[probing[0]])
         cell_counts[(info["prompt_name"], info["stiffness_class"], info["mass_class"])] += 1
         usable_count += 1
 
@@ -98,6 +136,8 @@ def audit_split(split_dir: Path, cfg: SystemConfig, write_limits: bool) -> None:
     LOGGER.info(
         "  Balanced cells covered: %d | Total 5 Hz transitions: %d", len(cell_counts), len(all_dq)
     )
+
+    _report_variety(grasp_poses, offsets)
 
     if write_limits:
         limits: dict[str, dict[str, float]] = {}

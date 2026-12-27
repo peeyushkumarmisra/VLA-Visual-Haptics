@@ -125,6 +125,32 @@ class TestStep1Contracts(unittest.TestCase):
         with self.assertRaisesRegex(ContractViolationError, "contact_slip"):
             replace(cfg, contact_slip=-cfg.contact_slip)
 
+    def test_disturbance_outside_safe_range_is_rejected(self) -> None:
+        """
+        Purpose:    Proves params.yaml refuses negative disturbances, ones the windup guard would
+                    cut, and a block jitter larger than the bin tolerance.
+        Input:      None.
+        Output:     None.
+        Complexity: O(n) time, O(n) memory, n = file size.
+        Hazards:    None.
+        """
+        cfg = SystemConfig.from_yaml(PARAMS_PATH)
+        for name in (
+            "home_jitter_max",
+            "disturb_approach_max",
+            "disturb_grasp_max",
+            "disturb_carry_max",
+        ):
+            for value in (-1.0, cfg.windup_guard):
+                with self.assertRaisesRegex(ContractViolationError, name):
+                    replace(cfg, expert=replace(cfg.expert, **{name: value}))
+        for name in ("joint_limit_margin", "disturb_settle_time", "max_policy_step"):
+            with self.assertRaisesRegex(ContractViolationError, name):
+                replace(cfg, expert=replace(cfg.expert, **{name: -1.0}))
+        with self.assertRaisesRegex(ContractViolationError, "spawn_jitter_xy"):
+            too_far = replace(cfg.supervisor, spawn_jitter_xy=cfg.supervisor.bin_half_extent)
+            replace(cfg, supervisor=too_far)
+
     def test_nan_inf_and_unknown_classes_are_rejected_at_boundary(self) -> None:
         """
         Purpose:    Proves NaN, Inf and UNKNOWN routing classes fail immediately at the boundary.

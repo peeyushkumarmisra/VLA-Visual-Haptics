@@ -4,7 +4,7 @@ What:  Single preprocessing, 256-bin action tokenizer, SVD-whitened prompt embed
        6-frame causal episode window dataset shared by training, ONNX export and 5 Hz inference.
 Core:  preprocess_frames, preprocess_state, window_indices, ActionTokenizer, load_embeddings,
        split_by_episode, EpisodeWindowDataset
-Shell: cache_prompt_embeddings, load_usable_episodes, main
+Shell: cache_prompt_embeddings, load_usable_episodes, load_training_split, main
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ ROUTE_BLUE_LABEL = 0
 ROUTE_RED_LABEL = 1
 MIN_SPLIT_GROUP = 1
 DEFAULT_SPLIT_SEED = 0
+DAGGER_MODE = "dagger"
+FAILED_FLAG_PREFIX = "failed:"
 CHANNEL_TRANSPOSE_AXES = (0, 3, 1, 2)
 
 
@@ -75,25 +77,30 @@ def preprocess_frames(frames_rgb: np.ndarray, ml: MlSpec) -> np.ndarray:
 
 def preprocess_state(states_nd: np.ndarray, ml: MlSpec) -> np.ndarray:
     """
-    Purpose:    Scales (T, state_dim) proprioception states into ~[-1, 1] using ml.state_scale.
+    Purpose:    Centres and scales (T, state_dim) proprioception states to ~[-1, 1], so a small
+                joint error stays visible, and clips outliers such as jammed-joint torques.
     Input:      states_nd np.ndarray of shape (T, state_dim) and ml MlSpec.
     Output:     np.ndarray contiguous float32 array of shape (T, state_dim).
     Complexity: O(T * state_dim) time and memory.
     Hazards:    ValueError if trailing dimension does not match len(ml.state_scale).
     """
+    center = np.asarray(ml.state_center, dtype=np.float32)
     scale = np.asarray(ml.state_scale, dtype=np.float32)
-    return np.ascontiguousarray(np.asarray(states_nd, dtype=np.float32) / scale)
+    scaled = (np.asarray(states_nd, dtype=np.float32) - center) / scale
+    return np.ascontiguousarray(np.clip(scaled, -ml.state_clip, ml.state_clip))
 
 
-def window_indices(step_idx: int, num_frames: int) -> list[int]:
+def window_indices(step_idx: int, num_frames: int, first_idx: int) -> list[int]:
     """
-    Purpose:    Builds causal frame indices [t - (T-1), ..., t] clamping pre-start indices to 0.
-    Input:      step_idx int current step and num_frames int causal history length T.
+    Purpose:    Builds causal frame indices [t - (T-1), ..., t] and repeats first_idx for earlier
+                ones, as the policy client does when an episode starts.
+    Input:      step_idx int current step, num_frames int causal history length T and first_idx
+                int first step the policy would see.
     Output:     list[int] of length num_frames.
     Complexity: O(T) time and memory.
     Hazards:    None.
     """
-    return [max(step_idx - k, 0) for k in range(num_frames - 1, -1, -1)]
+    return [max(step_idx - k, first_idx) for k in range(num_frames - 1, -1, -1)]
 
 
 class ActionTokenizer:
@@ -134,18 +141,34 @@ class ActionTokenizer:
         self.width = (self.high - self.low) / self.num_bins
 
     @classmethod
-    def from_limits_file(cls, limits_json: Path, ml: MlSpec) -> ActionTokenizer:
+    def from_limits_files(cls, limits_jsons: list[Path], ml: MlSpec) -> ActionTokenizer:
         """
-        Purpose:    Constructs ActionTokenizer from audit_dataset.py's action_limits.json + MlSpec.
-        Input:      limits_json Path and ml MlSpec from params.yaml.
+        Purpose:    Constructs one ActionTokenizer covering every action_limits.json written by
+                    audit_dataset.py, taking the widest bounds per action.
+        Input:      limits_jsons non-empty list[Path] and ml MlSpec from params.yaml.
         Output:     ActionTokenizer.
-        Complexity: O(action_dim) time and memory.
-        Hazards:    KeyError or ContractViolationError on missing action names or inverted bounds.
+        Complexity: O(F * action_dim) time and memory in files F.
+        Hazards:    FileNotFoundError if a folder was not audited with --write-limits. KeyError or
+                    ContractViolationError on missing action names or inverted bounds.
         """
-        raw = json.loads(Path(limits_json).read_text(encoding="utf-8"))
-        low = [float(raw[name]["min"]) for name in ACTION_NAMES]
-        high = [float(raw[name]["max"]) for name in ACTION_NAMES]
+        raws = [json.loads(Path(p).read_text(encoding="utf-8")) for p in limits_jsons]
+        low = [min(float(raw[name]["min"]) for raw in raws) for name in ACTION_NAMES]
+        high = [max(float(raw[name]["max"]) for raw in raws) for name in ACTION_NAMES]
         return cls(low, high, ml.num_bins, ml.action_dim, ml.min_num_bins)
+
+    def covers(self, other: ActionTokenizer) -> bool:
+        """
+        Purpose:    Checks whether this tokenizer can encode every action of another one unclipped.
+        Input:      other ActionTokenizer.
+        Output:     bool, True when bin count and dimensions match and the bounds enclose other.
+        Complexity: O(action_dim) time and memory.
+        Hazards:    None.
+        """
+        return (
+            self.num_bins == other.num_bins
+            and self.action_dim == other.action_dim
+            and bool(np.all(self.low <= other.low) and np.all(self.high >= other.high))
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -224,6 +247,25 @@ class ActionTokenizer:
         """
         return self.low + (np.asarray(tokens, dtype=np.float64) + HALF_BIN_OFFSET) * self.width
 
+    def decode_logits(self, logits: np.ndarray, arm_dof: int) -> np.ndarray:
+        """
+        Purpose:    Turns one step of action logits into an action. Joint deltas are the mean over
+                    all bins, which keeps small corrections that the single most likely bin rounds
+                    away. The grip force keeps the most likely bin, because its levels are distinct
+                    and a mean would command a force between two of them.
+        Input:      logits np.ndarray (action_dim, num_bins) and arm_dof int from params.yaml.
+        Output:     np.ndarray float64 of shape (action_dim,).
+        Complexity: O(action_dim * num_bins) time.
+        Hazards:    None.
+        """
+        out = self.decode(logits.argmax(axis=-1))
+        scores = logits[:arm_dof].astype(np.float64)
+        probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        probs /= probs.sum(axis=-1, keepdims=True)
+        for joint in range(arm_dof):
+            out[joint] = probs[joint] @ self.bin_centers(joint)
+        return out
+
     def bin_centers(self, dim: int) -> np.ndarray:
         """
         Purpose:    Returns all num_bins center values for one action dimension (e.g., grip force).
@@ -295,7 +337,8 @@ def _compute_route_labels(
     """
     Purpose:    Builds dense auxiliary bin routing labels (0=blue, 1=red, -1=ignore) spanning
                 MICRO_LIFT through the onset of lateral base swing during CARRY_TO_BIN.
-    Input:      phase int64 array, dq1 float64 array, valid bool array and target_bin str.
+    Input:      phase int64 array, dq1 float64 array of planned joint 1 steps in rad (without
+                disturbance corrections), valid bool array and target_bin str.
     Output:     np.ndarray int64 route labels of length len(dq1).
     Complexity: O(T) time and memory.
     Hazards:    None.
@@ -317,14 +360,31 @@ def _compute_route_labels(
     return labels
 
 
+def is_usable_episode(meta: dict[str, Any], result: dict[str, Any]) -> bool:
+    """
+    Purpose:    Decides whether an episode may be trained on. Expert episodes must succeed without
+                flags. In DAgger episodes the model drives and only the labels come from the
+                expert, so a failed outcome is allowed but recording faults are not.
+    Input:      meta dict from meta.json and result dict from result.json.
+    Output:     bool.
+    Complexity: O(F) in number of flags F.
+    Hazards:    None.
+    """
+    if meta.get("mode") == DAGGER_MODE:
+        return all(flag.startswith(FAILED_FLAG_PREFIX) for flag in meta["flags"])
+    return bool(result["success"]) and not meta["flags"]
+
+
 def load_usable_episodes(split_dir: Path, arm_dof: int) -> list[dict[str, Any]]:
     """
-    Purpose:    Loads every clean, bin-verified episode from split_dir/episode_* excluding static
-                HOMING prefix steps and computing auxiliary route and Rule-A cap masks.
+    Purpose:    Loads every usable episode from split_dir/episode_* (see is_usable_episode),
+                excluding static HOMING prefix steps and steps without a valid expert label, and
+                computing auxiliary route and Rule-A cap masks.
     Input:      split_dir Path and arm_dof int from params.yaml.
     Output:     list[dict[str, Any]] episode records ready for EpisodeWindowDataset.
     Complexity: O(E * T) in episodes E and per-episode steps T.
-    Hazards:    ContractViolationError if zero usable episodes exist in split_dir.
+    Hazards:    ContractViolationError if zero usable episodes exist in split_dir, or if a
+                recording is older than the per-finger force measurement.
     """
     episodes: list[dict[str, Any]] = []
     for ep_dir in sorted(Path(split_dir).glob("episode_*")):
@@ -333,17 +393,25 @@ def load_usable_episodes(split_dir: Path, arm_dof: int) -> list[dict[str, Any]]:
             continue
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
         res = json.loads(res_p.read_text(encoding="utf-8"))
-        if not res["success"] or meta["flags"]:
+        if not is_usable_episode(meta, res):
             continue
 
         info = meta["episode"]
         st = np.load(ep_dir / "steps.npz")
+        # NEGATIVE SPACE
+        invariant(
+            {"finger_force", "joint_torque", "pad_xyz"} <= set(st.files),
+            f"{ep_dir} has no measured forces or pad position, record it with the current code",
+        )
         targets = st["action"][:-1].astype(np.float64)
         states = np.concatenate(
             [
                 st["q_meas"].astype(np.float32),
                 st["fingers"].astype(np.float32),
                 st["grip_force_cmd"].astype(np.float32)[:, None],
+                st["finger_force"].astype(np.float32),
+                st["joint_torque"].astype(np.float32),
+                st["pad_xyz"].astype(np.float32),
             ],
             axis=1,
         )
@@ -355,6 +423,7 @@ def load_usable_episodes(split_dir: Path, arm_dof: int) -> list[dict[str, Any]]:
         ):
             homing[first_post - 1] = False
 
+        swing_dq1 = np.diff(st["q_ref"][:, 0]) if "q_ref" in st.files else targets[:, 0]
         valid = (
             st["action_valid"][:-1].astype(bool)
             & np.all(np.isfinite(targets), axis=1)
@@ -371,7 +440,8 @@ def load_usable_episodes(split_dir: Path, arm_dof: int) -> list[dict[str, Any]]:
                 "targets": targets,
                 "states": states,
                 "valid": valid,
-                "route": _compute_route_labels(phase, targets[:, 0], valid, info["target_bin"]),
+                "first_idx": int(np.argmax(~homing)),
+                "route": _compute_route_labels(phase, swing_dq1, valid, info["target_bin"]),
                 "cap_active": info["stiffness_class"] == "soft" and info["mass_class"] == "light",
             }
         )
@@ -404,6 +474,33 @@ def split_by_episode(
         val_eps.extend(group[:n_val])
         train_eps.extend(group[n_val:])
     return train_eps, (val_eps if val_eps else train_eps[:1])
+
+
+def load_training_split(
+    split_dirs: list[Path], arm_dof: int, val_fraction: float, seed: int = DEFAULT_SPLIT_SEED
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Purpose:    Loads and splits each recording folder on its own, then joins the parts. The base
+                folder keeps the same validation episodes when DAgger folders are added, so a
+                continued run is never validated on episodes it was trained on before.
+    Input:      split_dirs list[Path] with the base recording first, arm_dof int, val_fraction
+                float and seed int.
+    Output:     (train_eps, val_eps) tuple of episode lists.
+    Complexity: O(E * T) in episodes E and per-episode steps T.
+    Hazards:    ContractViolationError if any folder has zero usable episodes.
+    """
+    train_eps: list[dict[str, Any]] = []
+    val_eps: list[dict[str, Any]] = []
+    for idx, split_dir in enumerate(split_dirs):
+        train_part, val_part = split_by_episode(
+            load_usable_episodes(split_dir, arm_dof), val_fraction, seed
+        )
+        if idx > 0:
+            train_names = {ep["name"] for ep in train_part}
+            val_part = [ep for ep in val_part if ep["name"] not in train_names]
+        train_eps.extend(train_part)
+        val_eps.extend(val_part)
+    return train_eps, val_eps
 
 
 class EpisodeWindowDataset(Dataset):
@@ -460,7 +557,7 @@ class EpisodeWindowDataset(Dataset):
         """
         ep_i, step_t = self.index_pairs[idx]
         ep = self.episodes[ep_i]
-        win = window_indices(step_t, self.ml.num_frames)
+        win = window_indices(step_t, self.ml.num_frames, ep["first_idx"])
 
         rgb_list = []
         for f_idx in win:

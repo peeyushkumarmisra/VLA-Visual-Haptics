@@ -76,8 +76,9 @@ simplex_executor_node:
             control_rate: 50.0 # Hz
             policy_rate: 5.0 # Hz
             windup_guard: 0.50 # rad max lead of command over measured joints
+            joint_limit_margin: 0.05 # rad kept clear of URDF limits, a joint resting on one sticks
             soft_eps_threshold: 0.06 # visual strain separating stiff and soft at probe_force
-            slip_threshold: 6.0 # px downward block shift during micro-lift
+            slip_threshold: 5.5 # px downward block shift during micro-lift
             min_grip_eps: -0.05 # strain below which grip counts as lost
             soft_cooldown_ticks: 4 # 50 Hz ticks for camera lag after high force
             metrics_max_age: 0.10 # s before joint state counts as stale
@@ -120,11 +121,16 @@ simplex_executor_node:
             grip_step_timeout: 1.0 # s
             wait_timeout_offset: 1.5 # s
             probe_timeout_base: 2.0 # s
-            max_policy_step: 0.25 # rad
+            max_policy_step: 0.40 # rad, must cover the largest expert step
             max_policy_steps: 200
             policy_action_timeout: 10.0 # s without a policy action before the episode fails
             policy_home_time: 1.2 # s
             policy_done_tol: 0.22 # rad
+            home_jitter_max: 0.10 # rad per joint, random start pose of varied recordings
+            disturb_approach_max: 0.15 # rad per joint, pushed off the path before the grasp
+            disturb_grasp_max: 0.03 # rad per joint, while lowering onto the block
+            disturb_carry_max: 0.06 # rad per joint, while carrying the block
+            disturb_settle_time: 0.40 # s to steer back after a disturbed move
         fixed: # do not touch: tabletop floor barrier and arena coordinates
             workspace_floor_z: 0.024 # m, lowest allowed fingertip height
             floor_near_table_margin: 0.015 # m above floor where base yaw also freezes
@@ -180,17 +186,19 @@ arena_supervisor:
             service_wait_timeout: 20.0 # s
             call_timeout: 10.0 # s
             spin_step: 0.04 # s
+            spawn_jitter_xy: 0.010 # m, random block offset in x and y
             post_remove_settle: 0.35 # s
             post_spawn_settle: 0.25 # s
             post_episode_settle: 0.30 # s
             min_rtf_threshold: 0.20
             low_rtf_max_duration: 45.0 # s
             max_consecutive_faults: 3 # broken episodes in a row before the run stops
-            action_deadband_ratio: 0.60 # fraction of bin width zeroed around 0 rad
             min_tokenizer_bound: 0.05 # rad minimum symmetric joint delta range
+            label_block_shift_max: 0.005 # m, a DAgger label is dropped once the block was pushed further
             action_limit_margin: 1.15 # headroom factor on observed peak deltas
         fixed: # do not touch: sorting_arena.sdf coordinates and critical damping
             spawn_xyz: [0.20, 0.00, 0.026] # m
+            arm_axis_xy: [0.012, 0.00] # m, vertical axis of joint 1 from the URDF
             bin_half_extent: 0.065 # m
             entity_fall_z_min: -0.05 # m below table trips watchdog
             block_damping_ratio: 1.0 # critical damping c = 2 * ratio * sqrt(k * plate_mass)
@@ -218,13 +226,17 @@ vla_ml:
             precise_bn_batches: 32
             brightness_jitter: 12.0 # uint8 RGB jitter amplitude
             contrast_jitter: 0.08
-            state_noise_std: [0.004, 0.004, 0.004, 0.004, 0.0002, 0.0002, 0.04]
+            state_noise_std: [0.004, 0.004, 0.004, 0.004, 0.0002, 0.0002, 0.04, 0.05, 0.05, 0.02, 0.02, 0.02, 0.02, 0.001, 0.001, 0.001]
         fixed: # do not touch: tensor shapes, pretrained backbone and ONNX contract
             num_frames: 6
             num_bins: 256
             min_num_bins: 16
             action_dim: 5
-            state_dim: 7
+            # joints 1 to 4, finger positions, force command, force of each finger,
+            # torque of joints 1 to 4, x y z between the pads
+            state_dim: 16
+            # the entries above, split into one token each for joints, grip, torques and position
+            state_groups: [4, 5, 4, 3]
             embed_dim: 384
             route_classes: 2
             image_size: 224
@@ -236,4 +248,8 @@ vla_ml:
             onnx_atol: 0.0005
             imagenet_mean_rgb: [123.675, 116.28, 103.53]
             imagenet_std_rgb: [58.395, 57.12, 57.375]
-            state_scale: [3.14, 1.50, 1.50, 2.00, 0.02, 0.02, 7.00]
+            # typical value and spread of each state entry in the recordings, so that a small
+            # joint error stays visible to the network
+            state_center: [0.00, -0.30, 1.00, -0.50, 0.010, 0.010, 3.00, 3.00, 3.00, 0.00, -0.40, -0.40, -0.10, 0.20, 0.00, 0.10]
+            state_scale: [0.30, 0.40, 0.30, 0.60, 0.010, 0.010, 3.50, 3.00, 3.00, 0.10, 0.40, 0.40, 0.20, 0.04, 0.05, 0.06]
+            state_clip: 5.0 # limit after scaling, jammed joints read up to 1000 Nm

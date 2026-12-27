@@ -28,6 +28,17 @@ struct TrajectoryWaypoint {
     double time_from_start_s{0.0};
 };
 
+/**
+ * Purpose:    Reads the pose of a trajectory at one moment, cubic between waypoints like the arm
+ *             controller does.
+ * Input:      path vector of TrajectoryWaypoint with increasing times, elapsed_s double s.
+ * Output:     (4,) double rad, held at the first and last waypoint outside the time range.
+ * Complexity: O(log P) time, O(1) memory, P = waypoints.
+ * Hazards:    ContractViolationError on an empty path or non-finite elapsed_s.
+ */
+[[nodiscard]] JointAngles sample_trajectory(const std::vector<TrajectoryWaypoint>& path,
+                                            double elapsed_s);
+
 /** Result of one 50 Hz haptic force guardrail tick. */
 // TYPED
 struct SafeForceCommand {
@@ -121,6 +132,30 @@ class SimplexShield {
                                                       double duration_s);
 
     /**
+     * Purpose:    Shields every waypoint of a planned expert move against joint limits and floor,
+     *             and keeps the safe path so track_arm_path follows exactly what was published.
+     * Input:      path vector of TrajectoryWaypoint, first one at 0 s, times increasing.
+     *             q_measured (4,) double rad, current arm joints.
+     * Output:     SafeArmCommand, trajectory without the start waypoint, q_cmd at the start.
+     * Complexity: O(P * d) time, O(P) memory, P = waypoints, d = URDF chain depth.
+     * Hazards:    ContractViolationError on fewer than 2 waypoints, bad times or non-finite input.
+     */
+    [[nodiscard]] SafeArmCommand command_arm_path(const std::vector<TrajectoryWaypoint>& path,
+                                                  const JointAngles& q_measured);
+
+    /**
+     * Purpose:    Moves q_cmd to the pose the last commanded path has reached.
+     * Input:      elapsed_s double s, time since command_arm_path.
+     *             q_measured (4,) double rad, current arm joints.
+     *             period_s double s, control period (> 0).
+     * Output:     SafeArmCommand, 1-point trajectory at that pose.
+     * Complexity: O(d + log P) time, O(1) memory, P = waypoints, d = URDF chain depth.
+     * Hazards:    ContractViolationError before the first command_arm_path or on bad input.
+     */
+    [[nodiscard]] SafeArmCommand track_arm_path(double elapsed_s, const JointAngles& q_measured,
+                                                double period_s);
+
+    /**
      * Purpose:    Returns the current integrated safe arm setpoint q_cmd.
      * Input:      None.
      * Output:     const JointAngles& rad.
@@ -201,6 +236,7 @@ class SimplexShield {
     const UrdfKinematics* kin_{nullptr};
 
     JointAngles q_cmd_{0.0, 0.0, 0.0, 0.0};
+    std::vector<TrajectoryWaypoint> path_;
     double applied_force_n_{0.0};
 
     bool soft_seen_{false};

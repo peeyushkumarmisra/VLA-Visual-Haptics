@@ -24,6 +24,7 @@ QKV_PERMUTE_AXES = (2, 0, 3, 1, 4)
 ATTN_INV_SQRT_EXP = -0.5
 POS_EMBED_INIT_STD = 0.02
 SPATIAL_FLATTEN_DIM = 2
+IMAGE_AXES = 2
 LAST_DIM = -1
 SECOND_LAST_DIM = -2
 
@@ -74,8 +75,26 @@ class FilmBackbone(nn.Module):
         return (1.0 + gamma[..., None, None]) * feat + beta[..., None, None]
 
 
+def cell_grid(rows: int, cols: int) -> torch.Tensor:
+    """
+    Purpose:    Lists the (x, y) centre of every feature-map cell in [-1, 1], row by row.
+    Input:      rows int and cols int of the feature map.
+    Output:     torch.Tensor of shape (rows * cols, 2).
+    Complexity: O(rows * cols) time and memory.
+    Hazards:    None.
+    """
+    y, x = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, rows), torch.linspace(-1.0, 1.0, cols), indexing="ij"
+    )
+    return torch.stack([x.flatten(), y.flatten()], dim=LAST_DIM)
+
+
 class TokenLearner(nn.Module):
-    """Spatial softmax attention pooling compressing (N, C, h, w) feature maps into (N, S, D)."""
+    """
+    Spatial softmax attention pooling compressing (N, C, h, w) feature maps into (N, S, D). Every
+    token also carries the picture position it was pooled from, so the model can tell how far the
+    gripper is from the block.
+    """
 
     def __init__(self, in_channels: int, num_tokens: int, token_dim: int, hidden_dim: int) -> None:
         """
@@ -91,6 +110,7 @@ class TokenLearner(nn.Module):
             nn.Linear(in_channels, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, num_tokens)
         )
         self.proj = nn.Linear(in_channels, token_dim)
+        self.position_proj = nn.Linear(IMAGE_AXES, token_dim)
 
     def forward(self, feature_map: torch.Tensor) -> torch.Tensor:
         """
@@ -103,8 +123,9 @@ class TokenLearner(nn.Module):
         cells = self.norm(
             feature_map.flatten(SPATIAL_FLATTEN_DIM).transpose(1, SPATIAL_FLATTEN_DIM)
         )
-        weights = self.attn(cells).softmax(dim=1)
-        return self.proj(weights.transpose(1, SPATIAL_FLATTEN_DIM) @ cells)
+        weights = self.attn(cells).softmax(dim=1).transpose(1, SPATIAL_FLATTEN_DIM)
+        grid = cell_grid(*feature_map.shape[-IMAGE_AXES:]).to(cells)
+        return self.proj(weights @ cells) + self.position_proj(weights @ grid)
 
 
 class CausalSelfAttention(nn.Module):
@@ -190,7 +211,7 @@ class RT1Lite(nn.Module):
         num_bins: int,
         action_dim: int,
         embed_dim: int,
-        state_dim: int,
+        state_groups: tuple[int, ...],
         dropout: float,
         backbone_channels: int,
         mlp_ratio: int,
@@ -209,7 +230,7 @@ class RT1Lite(nn.Module):
         super().__init__()
         self.num_frames = num_frames
         self.tokens_per_frame = tokens_per_frame
-        self.total_tokens_per_frame = tokens_per_frame + 1
+        self.total_tokens_per_frame = tokens_per_frame + len(state_groups)
         self.dim = dim
         self.token_learner_hidden = token_learner_hidden
         self.depth = depth
@@ -217,7 +238,7 @@ class RT1Lite(nn.Module):
         self.num_bins = num_bins
         self.action_dim = action_dim
         self.embed_dim = embed_dim
-        self.state_dim = state_dim
+        self.state_groups = tuple(state_groups)
         self.dropout = dropout
         self.backbone_channels = backbone_channels
         self.mlp_ratio = mlp_ratio
@@ -230,8 +251,9 @@ class RT1Lite(nn.Module):
         self.token_learner = TokenLearner(
             backbone_channels, tokens_per_frame, dim, token_learner_hidden
         )
-        self.state_encoder = nn.Sequential(
-            nn.Linear(state_dim, dim), nn.GELU(), nn.Linear(dim, dim)
+        self.state_encoders = nn.ModuleList(
+            nn.Sequential(nn.Linear(size, dim), nn.GELU(), nn.Linear(dim, dim))
+            for size in self.state_groups
         )
         self.frame_pos = nn.Parameter(torch.zeros(1, num_frames, 1, dim))
         self.token_pos = nn.Parameter(torch.zeros(1, 1, self.total_tokens_per_frame, dim))
@@ -270,7 +292,7 @@ class RT1Lite(nn.Module):
             num_bins=ml.num_bins,
             action_dim=ml.action_dim,
             embed_dim=ml.embed_dim,
-            state_dim=ml.state_dim,
+            state_groups=ml.state_groups,
             dropout=ml.dropout,
             backbone_channels=ml.backbone_channels,
             mlp_ratio=ml.mlp_ratio,
@@ -297,7 +319,7 @@ class RT1Lite(nn.Module):
             "num_bins": self.num_bins,
             "action_dim": self.action_dim,
             "embed_dim": self.embed_dim,
-            "state_dim": self.state_dim,
+            "state_groups": self.state_groups,
             "dropout": self.dropout,
             "backbone_channels": self.backbone_channels,
             "mlp_ratio": self.mlp_ratio,
@@ -309,8 +331,9 @@ class RT1Lite(nn.Module):
         self, frames: torch.Tensor, states: torch.Tensor, prompt_embedding: torch.Tensor
     ) -> torch.Tensor:
         """
-        Purpose:    Encodes visual + proprioception tokens across the causal window, runs all
-                    Transformer blocks and mean-pools the final frame's output tokens.
+        Purpose:    Encodes the picture tokens and one token per group of readings across the
+                    causal window, runs all Transformer blocks and mean-pools the final frame's
+                    output tokens. The latest readings also reach the heads directly.
         Input:      frames (B, T, C, H, W), states (B, T, state_dim), prompt_embedding (B, E).
         Output:     torch.Tensor pooled representation of shape (B, dim).
         Complexity: O(B * T * backbone + B * (T*S)^2 * dim).
@@ -326,7 +349,11 @@ class RT1Lite(nn.Module):
         vis_tok = self.token_learner(self.backbone(flat_imgs, flat_prompts)).reshape(
             bsz, t_len, self.tokens_per_frame, LAST_DIM
         )
-        prop_tok = self.state_encoder(states).unsqueeze(SPATIAL_FLATTEN_DIM)
+        groups = states.split(self.state_groups, dim=LAST_DIM)
+        prop_tok = torch.stack(
+            [encode(group) for encode, group in zip(self.state_encoders, groups, strict=True)],
+            dim=SPATIAL_FLATTEN_DIM,
+        )
         seq = (
             torch.cat([vis_tok, prop_tok], dim=SPATIAL_FLATTEN_DIM)
             + self.frame_pos
@@ -335,7 +362,8 @@ class RT1Lite(nn.Module):
         x = seq.reshape(bsz, t_len * self.total_tokens_per_frame, LAST_DIM)
         for blk in self.blocks:
             x = blk(x, self.blocked_mask)
-        return self.final_norm(x[:, -self.total_tokens_per_frame :]).mean(dim=1)
+        pooled = self.final_norm(x[:, -self.total_tokens_per_frame :]).mean(dim=1)
+        return pooled + prop_tok[:, -1].sum(dim=1)
 
     def forward(
         self, frames: torch.Tensor, states: torch.Tensor, prompt_embedding: torch.Tensor

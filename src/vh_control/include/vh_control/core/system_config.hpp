@@ -89,6 +89,11 @@ struct ExpertSpec {
     double policy_action_timeout{0.0};
     double policy_home_time{0.0};
     double policy_done_tol{0.0};
+    double home_jitter_max{0.0};
+    double disturb_approach_max{0.0};
+    double disturb_grasp_max{0.0};
+    double disturb_carry_max{0.0};
+    double disturb_settle_time{0.0};
     int max_regrasps{0};
     int max_fsm_transitions_per_tick{0};
     int retreat_rise_steps{0};
@@ -173,6 +178,7 @@ struct SystemConfig {
     double control_rate{0.0};
     double policy_rate{0.0};
     double windup_guard{0.0};
+    double joint_limit_margin{0.0};
     double workspace_floor_z{0.0};
     double floor_near_table_margin{0.0};
     double carry_z{0.0};

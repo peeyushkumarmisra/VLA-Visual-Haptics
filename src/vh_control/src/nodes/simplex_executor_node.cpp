@@ -41,9 +41,11 @@ namespace vh_control::nodes {
 namespace {
 
 using vh_control::core::BinId;
+using vh_control::core::ContractViolationError;
 using vh_control::core::EpisodePhase;
 using vh_control::core::ExecutionMode;
 using vh_control::core::ExpertFsm;
+using vh_control::core::ExpertTickOutput;
 using vh_control::core::FingerPair;
 using vh_control::core::HapticSnapshot;
 using vh_control::core::HapticTracker;
@@ -56,6 +58,7 @@ using vh_control::core::PromptId;
 using vh_control::core::RawProbeSample;
 using vh_control::core::SafeArmCommand;
 using vh_control::core::SafeForceCommand;
+using vh_control::core::ShadowInput;
 using vh_control::core::SimplexShield;
 using vh_control::core::StiffnessClass;
 using vh_control::core::SystemConfig;
@@ -202,6 +205,7 @@ class SimplexExecutorNode : public rclcpp::Node {
 
         control_period_s_ = 1.0 / cfg_.control_rate;
         policy_period_s_ = 1.0 / cfg_.policy_rate;
+        q_ref_ = cfg_.pose_home;
         last_arm_cmd_.q_cmd_rad = cfg_.pose_home;
         last_arm_cmd_.tip_z_m = kin_->tip_z(cfg_.pose_home);
         last_arm_cmd_.pad_z_m = kin_->pad_center_pose(cfg_.pose_home).translation().z();
@@ -305,7 +309,9 @@ class SimplexExecutorNode : public rclcpp::Node {
     }
 
     /**
-     * Purpose:    Caches latest finite arm/finger joint states and updates HapticTracker stillness.
+     * Purpose:    Caches latest finite arm/finger joint states, the arm joint torques and the
+     *             force measured on each finger (positive squeezes), then updates HapticTracker
+     *             stillness.
      * Input:      msg JointState ROS message.
      * Output:     None.
      * Complexity: O(J) over reported joints J.
@@ -316,6 +322,9 @@ class SimplexExecutorNode : public rclcpp::Node {
         for (std::size_t idx = 0; idx < count; ++idx) {
             if (std::isfinite(msg.position[idx])) {
                 joint_map_[msg.name[idx]] = msg.position[idx];
+            }
+            if (idx < msg.effort.size() && std::isfinite(msg.effort[idx])) {
+                effort_map_[msg.name[idx]] = msg.effort[idx];
             }
         }
 
@@ -328,6 +337,7 @@ class SimplexExecutorNode : public rclcpp::Node {
                 return;
             }
             q[j] = it->second;
+            joint_torque_nm_[j] = effort_map_[kArmNames[j]];
         }
         const auto it_l = joint_map_.find("gripper_left_joint");
         const auto it_r = joint_map_.find("gripper_right_joint");
@@ -337,6 +347,7 @@ class SimplexExecutorNode : public rclcpp::Node {
 
         q_measured_ = q;
         fingers_m_ = {it_l->second, it_r->second};
+        finger_force_n_ = {-effort_map_["gripper_left_joint"], -effort_map_["gripper_right_joint"]};
         have_joints_ = true;
 
         double stamp_s = rclcpp::Time(msg.header.stamp).seconds();
@@ -390,7 +401,7 @@ class SimplexExecutorNode : public rclcpp::Node {
      */
     void on_desired_action(const vh_interfaces::msg::DesiredAction& msg) {
         // NEGATIVE SPACE
-        if (!have_joints_ || mode_ != ExecutionMode::kPolicy || phase_ != EpisodePhase::kApproach ||
+        if (!have_joints_ || mode_ == ExecutionMode::kExpert || phase_ != EpisodePhase::kApproach ||
             msg.episode_id != episode_id_) {
             return;
         }
@@ -405,12 +416,14 @@ class SimplexExecutorNode : public rclcpp::Node {
             return;
         }
 
+        const double now_s = now().seconds();
+        q_policy_from_ = commanded_pose(now_s);
         last_arm_cmd_ =
             shield_->step_policy_arm(dq, max_policy_step_rad_, q_measured_, policy_period_s_);
         publish_trajectory(last_arm_cmd_.trajectory);
         policy_requested_force_n_ = msg.grip_force_n;
         ++policy_steps_;
-        last_policy_action_s_ = now().seconds();
+        last_policy_action_s_ = now_s;
 
         if (policy_steps_ >= max_policy_steps_) {
             finish_policy_episode(EpisodePhase::kFailed, "POLICY_MAX_STEPS",
@@ -423,7 +436,8 @@ class SimplexExecutorNode : public rclcpp::Node {
      * Input:      req StartEpisode::Request and resp StartEpisode::Response.
      * Output:     Populates resp.accepted and resp.message.
      * Complexity: O(1) time, O(1) memory.
-     * Hazards:    Rejects requests when busy, before /joint_states arrives or on invalid IDs.
+     * Hazards:    Rejects requests when busy, before /joint_states arrives, on invalid IDs or
+     *             when the expert cannot reach block_xy_m.
      */
     void on_start_episode(const vh_interfaces::srv::StartEpisode::Request& req,
                           vh_interfaces::srv::StartEpisode::Response& resp) {
@@ -438,7 +452,7 @@ class SimplexExecutorNode : public rclcpp::Node {
             resp.message = "No /joint_states received yet";
             return;
         }
-        if (req.mode > static_cast<std::uint8_t>(ExecutionMode::kPolicy) ||
+        if (req.mode > static_cast<std::uint8_t>(ExecutionMode::kDagger) ||
             req.prompt_id >= static_cast<std::uint8_t>(kPromptCount)) {
             resp.accepted = false;
             resp.message = "Invalid mode or prompt_id in StartEpisode request";
@@ -446,21 +460,33 @@ class SimplexExecutorNode : public rclcpp::Node {
         }
 
         const double now_s = now().seconds();
+        const auto prompt_id = static_cast<PromptId>(req.prompt_id);
+        if (req.mode != static_cast<std::uint8_t>(ExecutionMode::kPolicy)) {
+            try {
+                expert_->start_episode(req.episode_id, prompt_id, q_measured_, now_s,
+                                       req.block_xy_m, req.variation_seed);
+            } catch (const ContractViolationError& err) {
+                resp.accepted = false;
+                resp.message = join_parts({"Expert cannot start: ", err.what()});
+                return;
+            }
+        }
         episode_id_ = req.episode_id;
         mode_ = static_cast<ExecutionMode>(req.mode);
-        prompt_id_ = static_cast<PromptId>(req.prompt_id);
+        prompt_id_ = prompt_id;
         shield_enabled_ = req.enable_shield;
         failure_code_.clear();
         step_label_ = "homing";
         decided_stiffness_ = StiffnessClass::kUnknown;
         decided_mass_ = MassClass::kUnknown;
         decided_bin_ = BinId::kUnknown;
+        label_ = ExpertTickOutput{};
+        label_.phase = EpisodePhase::kHoming;
 
         tracker_->reset();
         shield_->reset(q_measured_);
 
         if (mode_ == ExecutionMode::kExpert) {
-            expert_->start_episode(episode_id_, prompt_id_, q_measured_, now_s);
             phase_ = expert_->phase();
         } else {
             phase_ = EpisodePhase::kHoming;
@@ -489,6 +515,11 @@ class SimplexExecutorNode : public rclcpp::Node {
     void finish_policy_episode(EpisodePhase terminal, const std::string& code, double park_time_s) {
         phase_ = terminal;
         failure_code_ = code;
+        label_ = ExpertTickOutput{};
+        if (mode_ == ExecutionMode::kDagger) {
+            label_.phase = terminal;
+            expert_->stop();
+        }
         step_label_ = code.empty() ? "done" : code;
         policy_requested_force_n_ = cfg_.open_force;
         last_arm_cmd_ = shield_->command_arm_waypoint(cfg_.pose_home, q_measured_, park_time_s);
@@ -550,12 +581,13 @@ class SimplexExecutorNode : public rclcpp::Node {
             tracker_->clear_reference();
         }
         if (exp.emit_new_trajectory) {
-            const auto goal_cmd = shield_->command_arm_waypoint(exp.trajectory_goal, q_measured_,
-                                                                exp.trajectory_duration_s);
-            publish_trajectory(goal_cmd.trajectory);
+            publish_trajectory(shield_->command_arm_path(exp.trajectory, q_measured_).trajectory);
         }
+        q_ref_ = exp.q_ref_smooth;
         last_arm_cmd_ =
-            shield_->command_arm_waypoint(exp.q_ref_smooth, q_measured_, control_period_s_);
+            exp.following_path
+                ? shield_->track_arm_path(exp.path_elapsed_s, q_measured_, control_period_s_)
+                : shield_->command_arm_waypoint(exp.q_ref_smooth, q_measured_, control_period_s_);
         last_force_cmd_ =
             shield_->step_force(exp.requested_force_n, haptic, in_carry, shield_enabled_, now_s);
         publish_grip_force(last_force_cmd_.safe_force_n);
@@ -576,7 +608,11 @@ class SimplexExecutorNode : public rclcpp::Node {
                 last_arm_cmd_.q_cmd_rad = q_measured_;
                 phase_ = EpisodePhase::kApproach;
                 last_policy_action_s_ = now_s;
+                q_policy_from_ = last_arm_cmd_.q_cmd_rad;
                 step_label_ = "policy_closed_loop";
+                if (mode_ == ExecutionMode::kDagger) {
+                    expert_->begin_shadow(last_arm_cmd_.q_cmd_rad, now_s);
+                }
             }
             return;
         }
@@ -590,7 +626,61 @@ class SimplexExecutorNode : public rclcpp::Node {
             last_force_cmd_ = shield_->step_force(policy_requested_force_n_, haptic, in_carry,
                                                   shield_enabled_, now_s);
             publish_grip_force(last_force_cmd_.safe_force_n);
-            update_policy_completion();
+            if (mode_ == ExecutionMode::kDagger) {
+                step_shadow_expert(now_s, haptic);
+            }
+            if (phase_ == EpisodePhase::kApproach) {
+                update_policy_completion();
+            }
+        }
+    }
+
+    /**
+     * Purpose:    Returns the pose the policy trajectory asks for at this moment, on the way from
+     *             the previous command to the last one.
+     * Input:      now_s timestamp in s.
+     * Output:     (4,) double rad.
+     * Complexity: O(kArmDof) time, O(1) memory.
+     * Hazards:    None.
+     */
+    [[nodiscard]] JointAngles commanded_pose(double now_s) const {
+        const double part =
+            std::clamp((now_s - last_policy_action_s_) / policy_period_s_, 0.0, 1.0);
+        JointAngles out{};
+        for (std::size_t j = 0; j < kArmDof; ++j) {
+            const double span = last_arm_cmd_.q_cmd_rad[j] - q_policy_from_[j];
+            out[j] = q_policy_from_[j] + (part * span);
+        }
+        return out;
+    }
+
+    /**
+     * Purpose:    Lets the expert label the current policy state, and ends the episode once the
+     *             block is lost because no useful label can follow.
+     * Input:      now_s timestamp in s and haptic snapshot.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    Never moves the arm. Clears the touch reference when a re-grasp opens.
+     */
+    void step_shadow_expert(double now_s, const HapticSnapshot& haptic) {
+        ShadowInput input;
+        input.q_cmd = commanded_pose(now_s);
+        input.q_measured = q_measured_;
+        input.haptic = haptic;
+        input.requested_force_n = last_force_cmd_.requested_force_n;
+        input.applied_force_n = last_force_cmd_.safe_force_n;
+        label_ = expert_->tick_shadow(now_s, input);
+        decided_stiffness_ = label_.decided_stiffness;
+        decided_mass_ = label_.decided_mass;
+        decided_bin_ = label_.decided_bin;
+        if (label_.clear_haptic_reference) {
+            tracker_->clear_reference();
+        }
+        if (label_.phase == EpisodePhase::kFailed) {
+            const std::string loss_code = label_.failure_code;
+            finish_policy_episode(EpisodePhase::kFailed, loss_code, cfg_.expert.fail_home_duration);
+        } else if (label_.phase == EpisodePhase::kDone) {
+            finish_policy_episode(EpisodePhase::kDone, "", cfg_.expert.home_duration);
         }
     }
 
@@ -640,9 +730,20 @@ class SimplexExecutorNode : public rclcpp::Node {
         st.step_label = step_label_;
         st.failure_code = failure_code_;
 
-        st.q_cmd_rad = last_arm_cmd_.q_cmd_rad;
+        const bool labelling = mode_ == ExecutionMode::kDagger && phase_ == EpisodePhase::kApproach;
+        st.q_cmd_rad = labelling ? commanded_pose(stamp.seconds()) : last_arm_cmd_.q_cmd_rad;
+        st.q_ref_rad = st.q_cmd_rad;
+        if (mode_ == ExecutionMode::kExpert) {
+            st.q_ref_rad = q_ref_;
+        } else if (labelling) {
+            st.q_ref_rad = label_.q_ref_smooth;
+        }
         st.q_measured_rad = q_measured_;
+        st.joint_torque_nm = joint_torque_nm_;
+        const Eigen::Vector3d pad = kin_->pad_center_pose(q_measured_).translation();
+        st.pad_xyz_m = {pad.x(), pad.y(), pad.z()};
         st.finger_pos_m = fingers_m_;
+        st.finger_force_n = finger_force_n_;
         st.tip_z_m = last_arm_cmd_.tip_z_m;
         st.pad_z_m = last_arm_cmd_.pad_z_m;
         st.floor_clamped = last_arm_cmd_.floor_clamped;
@@ -654,6 +755,12 @@ class SimplexExecutorNode : public rclcpp::Node {
         st.requested_force_n = last_force_cmd_.requested_force_n;
         st.safe_force_n = last_force_cmd_.safe_force_n;
         st.shield_rule = static_cast<std::uint8_t>(last_force_cmd_.rule);
+
+        st.label_valid = labelling && label_.label_valid;
+        st.shadow_phase =
+            static_cast<std::uint8_t>(mode_ == ExecutionMode::kDagger ? label_.phase : phase_);
+        st.q_label_rad = labelling ? label_.q_label : st.q_cmd_rad;
+        st.force_label_n = labelling ? label_.requested_force_n : last_force_cmd_.safe_force_n;
 
         st.probe_status = static_cast<std::uint8_t>(haptic.effective_status);
         st.reference_latched = haptic.reference_latched;
@@ -691,9 +798,12 @@ class SimplexExecutorNode : public rclcpp::Node {
     double policy_retreat_z_m_{0.0};
 
     std::unordered_map<std::string, double> joint_map_;
+    std::unordered_map<std::string, double> effort_map_;
     bool have_joints_{false};
     JointAngles q_measured_{0.0, 0.0, 0.0, 0.0};
+    JointAngles joint_torque_nm_{0.0, 0.0, 0.0, 0.0};
     FingerPair fingers_m_{0.0, 0.0};
+    FingerPair finger_force_n_{0.0, 0.0};
 
     std::uint32_t episode_id_{0};
     ExecutionMode mode_{ExecutionMode::kExpert};
@@ -707,6 +817,8 @@ class SimplexExecutorNode : public rclcpp::Node {
     double policy_requested_force_n_{0.0};
     int policy_steps_{0};
     double last_policy_action_s_{0.0};
+    JointAngles q_policy_from_{0.0, 0.0, 0.0, 0.0};
+    ExpertTickOutput label_{};
     bool seen_grip_{false};
     bool seen_route_{false};
     bool seen_release_{false};
@@ -715,6 +827,7 @@ class SimplexExecutorNode : public rclcpp::Node {
     MassClass decided_mass_{MassClass::kUnknown};
     BinId decided_bin_{BinId::kUnknown};
 
+    JointAngles q_ref_{0.0, 0.0, 0.0, 0.0};
     SafeArmCommand last_arm_cmd_{};
     SafeForceCommand last_force_cmd_{};
 

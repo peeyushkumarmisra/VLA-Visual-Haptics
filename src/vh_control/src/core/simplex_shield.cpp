@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -20,9 +21,37 @@ constexpr double kForceEpsN = 1.0e-9;
 constexpr double kClampEps = 1.0e-12;
 constexpr double kHalfStep = 0.5;
 constexpr double kTwo = 2.0;
+constexpr double kHermiteCubicC1 = 3.0;
 constexpr double kFullRangeWindupRad = 100.0;
 
 }  // namespace
+
+JointAngles sample_trajectory(const std::vector<TrajectoryWaypoint>& path, double elapsed_s) {
+    // CONTRACT
+    invariant(!path.empty(), "sample_trajectory requires at least one waypoint");
+    require_finite(elapsed_s, "elapsed_s");
+    if (elapsed_s <= path.front().time_from_start_s) {
+        return path.front().positions;
+    }
+    if (elapsed_s >= path.back().time_from_start_s) {
+        return path.back().positions;
+    }
+    const auto next =
+        std::upper_bound(path.begin(), path.end(), elapsed_s,
+                         [](double t, const auto& wp) { return t < wp.time_from_start_s; });
+    const TrajectoryWaypoint& b = *next;
+    const TrajectoryWaypoint& a = *std::prev(next);
+    const double span_s = b.time_from_start_s - a.time_from_start_s;
+    const double tau = (elapsed_s - a.time_from_start_s) / span_s;
+    const double rest = 1.0 - tau;
+    const double s = tau * tau * (kHermiteCubicC1 - (kTwo * tau));
+    JointAngles out{};
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+        out[j] = a.positions[j] + (s * (b.positions[j] - a.positions[j])) +
+                 (span_s * tau * rest * ((rest * a.velocities[j]) - (tau * b.velocities[j])));
+    }
+    return out;
+}
 
 SimplexShield::SimplexShield(SystemConfig config, const UrdfKinematics& kinematics)
     : cfg_(std::move(config)), kin_(&kinematics) {
@@ -37,8 +66,10 @@ void SimplexShield::reset(const JointAngles& q_initial) {
     require_joint_angles(q_initial, "q_initial");
     for (std::size_t j = 0; j < kArmDof; ++j) {
         const Interval& lim = kin_->joint_limit(j);
-        q_cmd_[j] = std::clamp(q_initial[j], lim.low, lim.high);
+        q_cmd_[j] = std::clamp(q_initial[j], lim.low + cfg_.joint_limit_margin,
+                               lim.high - cfg_.joint_limit_margin);
     }
+    path_.clear();
     applied_force_n_ = cfg_.open_force;
     soft_seen_ = false;
     slip_seen_ = false;
@@ -191,9 +222,9 @@ SafeArmCommand SimplexShield::step_policy_arm(const JointAngles& delta_q_rad,
     }
 
     const JointAngles q_prev = q_cmd_;
-    const ProjectedArmCommand proj1 =
-        kin_->project_arm_command(q_desired, q_prev, q_measured, cfg_.windup_guard,
-                                  cfg_.workspace_floor_z, cfg_.floor_near_table_margin);
+    const ProjectedArmCommand proj1 = kin_->project_arm_command(
+        q_desired, q_prev, q_measured, cfg_.windup_guard, cfg_.workspace_floor_z,
+        cfg_.floor_near_table_margin, cfg_.joint_limit_margin);
     q_cmd_ = proj1.q_safe;
 
     JointAngles dq_applied{};
@@ -205,9 +236,9 @@ SafeArmCommand SimplexShield::step_policy_arm(const JointAngles& delta_q_rad,
         q_extrap_raw[j] = q_cmd_[j] + (kHalfStep * dq_applied[j]);
     }
 
-    const ProjectedArmCommand proj2 =
-        kin_->project_arm_command(q_extrap_raw, q_cmd_, q_measured, cfg_.windup_guard,
-                                  cfg_.workspace_floor_z, cfg_.floor_near_table_margin);
+    const ProjectedArmCommand proj2 = kin_->project_arm_command(
+        q_extrap_raw, q_cmd_, q_measured, cfg_.windup_guard, cfg_.workspace_floor_z,
+        cfg_.floor_near_table_margin, cfg_.joint_limit_margin);
 
     SafeArmCommand out;
     out.q_cmd_rad = q_cmd_;
@@ -231,9 +262,9 @@ SafeArmCommand SimplexShield::command_arm_waypoint(const JointAngles& q_target,
     require_finite(duration_s, "duration_s");
     invariant(duration_s > 0.0, "duration_s must be > 0 in command_arm_waypoint");
 
-    const ProjectedArmCommand proj =
-        kin_->project_arm_command(q_target, q_cmd_, q_measured, kFullRangeWindupRad,
-                                  cfg_.workspace_floor_z, cfg_.floor_near_table_margin);
+    const ProjectedArmCommand proj = kin_->project_arm_command(
+        q_target, q_cmd_, q_measured, kFullRangeWindupRad, cfg_.workspace_floor_z,
+        cfg_.floor_near_table_margin, cfg_.joint_limit_margin);
     q_cmd_ = proj.q_safe;
 
     SafeArmCommand out;
@@ -245,6 +276,49 @@ SafeArmCommand SimplexShield::command_arm_waypoint(const JointAngles& q_target,
     out.windup_clamped = {false, false, false, false};
     out.trajectory.push_back(TrajectoryWaypoint{q_cmd_, {0.0, 0.0, 0.0, 0.0}, duration_s});
     return out;
+}
+
+SafeArmCommand SimplexShield::command_arm_path(const std::vector<TrajectoryWaypoint>& path,
+                                               const JointAngles& q_measured) {
+    // CONTRACT
+    invariant(path.size() > 1U && path.front().time_from_start_s == 0.0,
+              "command_arm_path needs a start waypoint at 0 s and at least one more");
+    require_joint_angles(q_measured, "q_measured");
+
+    path_.clear();
+    path_.reserve(path.size());
+    SafeArmCommand out;
+    JointAngles q_prev = q_cmd_;
+    for (const TrajectoryWaypoint& wp : path) {
+        require_finite(wp.time_from_start_s, "time_from_start_s");
+        require_joint_angles(wp.velocities, "path velocities");
+        invariant(path_.empty() || wp.time_from_start_s > path_.back().time_from_start_s,
+                  "command_arm_path times must increase");
+        const ProjectedArmCommand proj = kin_->project_arm_command(
+            wp.positions, q_prev, q_measured, kFullRangeWindupRad, cfg_.workspace_floor_z,
+            cfg_.floor_near_table_margin, cfg_.joint_limit_margin);
+        TrajectoryWaypoint safe{proj.q_safe, wp.velocities, wp.time_from_start_s};
+        for (std::size_t j = 0; j < kArmDof; ++j) {
+            if (std::abs(proj.q_safe[j] - wp.positions[j]) > kClampEps) {
+                safe.velocities[j] = 0.0;
+            }
+        }
+        out.floor_clamped = out.floor_clamped || proj.floor_clamped;
+        out.joint_limit_clamped = out.joint_limit_clamped || proj.joint_limit_clamped;
+        path_.push_back(safe);
+        q_prev = proj.q_safe;
+    }
+    q_cmd_ = path_.front().positions;
+    out.q_cmd_rad = q_cmd_;
+    out.tip_z_m = kin_->tip_z(q_cmd_);
+    out.pad_z_m = kin_->pad_center_pose(q_cmd_).translation().z();
+    out.trajectory.assign(path_.begin() + 1, path_.end());
+    return out;
+}
+
+SafeArmCommand SimplexShield::track_arm_path(double elapsed_s, const JointAngles& q_measured,
+                                             double period_s) {
+    return command_arm_waypoint(sample_trajectory(path_, elapsed_s), q_measured, period_s);
 }
 
 }  // namespace vh_control::core

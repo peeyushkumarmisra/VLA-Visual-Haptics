@@ -2,7 +2,8 @@
 train.py
 What:  4 GB GTX 1650-safe AMP training pipeline for RT1Lite with two-tier AdamW learning rates,
        cosine warm-up schedule, Rule-A physics regularization and precise BatchNorm recalibration.
-Core:  load_trained_run, compute_batch_loss, recalibrate_precise_bn, evaluate_loader
+Core:  load_trained_run, load_initial_run, compute_batch_loss, recalibrate_precise_bn,
+       evaluate_loader
 Shell: main (CLI parsing, params.yaml loading, DataLoader loops, CSV metrics and checkpoints)
 """
 
@@ -23,14 +24,13 @@ from torch import nn
 from torch.nn import functional as nn_func
 from torch.utils.data import DataLoader
 
-from vh_vla.core.contracts import SystemConfig
+from vh_vla.core.contracts import MlSpec, SystemConfig, invariant
 from vh_vla.ml.rt1_lite import RT1Lite, overgrip_penalty
 from vh_vla.ml.tokenizer_and_data import (
     ActionTokenizer,
     EpisodeWindowDataset,
     load_embeddings,
-    load_usable_episodes,
-    split_by_episode,
+    load_training_split,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -71,6 +71,34 @@ def load_trained_run(
     model = RT1Lite(**ckpt["model_config"], pretrained=False)
     model.load_state_dict(ckpt["model"])
     return model.to(device).eval(), ActionTokenizer.from_dict(ckpt["tokenizer"]), ckpt
+
+
+def load_initial_run(
+    run_dir: Path, data_tokenizer: ActionTokenizer, ml: MlSpec
+) -> tuple[RT1Lite, ActionTokenizer]:
+    """
+    Purpose:    Restores best.pt of an earlier run to continue training on more data. The model
+                keeps its own tokenizer, because its output bins only have meaning with it.
+    Input:      run_dir Path, data_tokenizer ActionTokenizer covering all training folders and
+                ml MlSpec from params.yaml.
+    Output:     (model, checkpoint_tokenizer) tuple on CPU.
+    Complexity: O(model parameters) load time and memory.
+    Hazards:    ContractViolationError if the model shape differs from params.yaml or the new
+                actions exceed the checkpoint's tokenizer bounds.
+    """
+    model, tokenizer, ckpt = load_trained_run(run_dir)
+    # CONTRACT
+    invariant(
+        ckpt["model_config"] == RT1Lite.from_ml_spec(ml, pretrained=False).model_config(),
+        f"--init-from {run_dir}: model settings differ from vla_ml in params.yaml",
+    )
+    invariant(
+        tokenizer.covers(data_tokenizer),
+        f"--init-from {run_dir}: its action bounds {tokenizer.low}..{tokenizer.high} do not cover "
+        f"the training data {data_tokenizer.low}..{data_tokenizer.high}. "
+        "Train without --init-from",
+    )
+    return model, tokenizer
 
 
 def compute_batch_loss(
@@ -257,7 +285,15 @@ def _parse_args() -> argparse.Namespace:
     Hazards:    None.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train-dir", default="/workspace/data/train")
+    parser.add_argument(
+        "--train-dir",
+        nargs="+",
+        default=["/workspace/data/train"],
+        help="recording folders, base recording first, DAgger rounds after it",
+    )
+    parser.add_argument(
+        "--init-from", default=None, help="run folder whose best.pt is trained further"
+    )
     parser.add_argument("--embeddings", default="/workspace/data/prompt_embeddings.npz")
     parser.add_argument("--params", default=str(_default_params_yaml()))
     parser.add_argument("--runs-root", default="/workspace/data/runs")
@@ -282,7 +318,8 @@ def main() -> None:
     Input:      None (reads CLI arguments via _parse_args).
     Output:     None.
     Complexity: O(epochs * N_train * forward_backward).
-    Hazards:    ContractViolationError on invalid params.yaml or empty dataset split.
+    Hazards:    ContractViolationError on invalid params.yaml, an empty dataset split or an
+                --init-from run that does not fit the data or would be overwritten.
     """
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     args = _parse_args()
@@ -302,11 +339,23 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
 
-    train_dir = Path(args.train_dir)
-    tokenizer = ActionTokenizer.from_limits_file(train_dir / "action_limits.json", ml)
+    run_dir = Path(args.runs_root) / args.run_name
+    train_dirs = [Path(d) for d in args.train_dir]
+    tokenizer = ActionTokenizer.from_limits_files(
+        [d / "action_limits.json" for d in train_dirs], ml
+    )
+    model: RT1Lite | None = None
+    if args.init_from is not None:
+        # NEGATIVE SPACE
+        invariant(
+            Path(args.init_from).resolve() != run_dir.resolve(),
+            "--init-from and --run-name name the same run, which would overwrite it",
+        )
+        model, tokenizer = load_initial_run(Path(args.init_from), tokenizer, ml)
     embeds = load_embeddings(Path(args.embeddings), whiten=True)
-    usable = load_usable_episodes(train_dir, cfg.arm_dof)
-    train_eps, val_eps = split_by_episode(usable, ml.val_split_ratio, args.seed)
+    train_eps, val_eps = load_training_split(
+        train_dirs, cfg.arm_dof, ml.val_split_ratio, args.seed
+    )
 
     train_ds = EpisodeWindowDataset(train_eps, tokenizer, embeds, ml, augment=True)
     clean_ds = EpisodeWindowDataset(train_eps, tokenizer, embeds, ml, augment=False)
@@ -320,7 +369,9 @@ def main() -> None:
     )
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=args.workers)
 
-    model = RT1Lite.from_ml_spec(ml, pretrained=not args.no_pretrained).to(device)
+    if model is None:
+        model = RT1Lite.from_ml_spec(ml, pretrained=not args.no_pretrained)
+    model = model.to(device)
     bb_params, head_params = model.parameter_groups()
     opt = torch.optim.AdamW(
         [{"params": bb_params, "lr": lr_backbone}, {"params": head_params, "lr": lr_new}],
@@ -363,7 +414,6 @@ def main() -> None:
         return COSINE_HALF_SCALE * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_mult)
-    run_dir = Path(args.runs_root) / args.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     tokenizer.save(run_dir / "tokenizer.json")
     resolved_cfg = {

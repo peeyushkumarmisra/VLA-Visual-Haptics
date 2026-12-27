@@ -317,9 +317,9 @@ TEST(UrdfKinematicsTest, ControlBarrierWorkspaceShieldBlocksDivesAndAllowsEscape
     const JointAngles q_dive_with_yaw{kHighDiveYawRad, q_pregrasp[1] + kHighDiveShoulderDeltaRad,
                                       q_pregrasp[kJoint3Idx], q_pregrasp[kJoint4Idx]};
     ASSERT_LT(kin.tip_z(q_dive_with_yaw), cfg.workspace_floor_z);
-    const auto proj_high =
-        kin.project_arm_command(q_dive_with_yaw, q_pregrasp, q_pregrasp, cfg.windup_guard,
-                                cfg.workspace_floor_z, cfg.floor_near_table_margin);
+    const auto proj_high = kin.project_arm_command(
+        q_dive_with_yaw, q_pregrasp, q_pregrasp, cfg.windup_guard, cfg.workspace_floor_z,
+        cfg.floor_near_table_margin, cfg.joint_limit_margin);
     EXPECT_TRUE(proj_high.floor_clamped);
     EXPECT_GE(proj_high.tip_z_m, cfg.workspace_floor_z);
     EXPECT_NEAR(proj_high.q_safe[0], kHighDiveYawRad, kTightTol);
@@ -333,18 +333,18 @@ TEST(UrdfKinematicsTest, ControlBarrierWorkspaceShieldBlocksDivesAndAllowsEscape
     const JointAngles q_low_dive{kLowDiveYawRad, q_grasp[1] + kLowDiveShoulderDeltaRad,
                                  q_grasp[kJoint3Idx], q_grasp[kJoint4Idx]};
     ASSERT_LT(kin.tip_z(q_low_dive), cfg.workspace_floor_z);
-    const auto proj_low =
-        kin.project_arm_command(q_low_dive, q_grasp, q_grasp, cfg.windup_guard,
-                                cfg.workspace_floor_z, cfg.floor_near_table_margin);
+    const auto proj_low = kin.project_arm_command(
+        q_low_dive, q_grasp, q_grasp, cfg.windup_guard, cfg.workspace_floor_z,
+        cfg.floor_near_table_margin, cfg.joint_limit_margin);
     EXPECT_TRUE(proj_low.floor_clamped);
     EXPECT_NEAR(proj_low.q_safe[0], q_grasp[0], kTightTol);
     EXPECT_GE(proj_low.tip_z_m, cfg.workspace_floor_z);
 
     JointAngles q_huge = cfg.pose_home;
     q_huge[0] = kHugeYawCmdRad;
-    const auto proj_wind =
-        kin.project_arm_command(q_huge, cfg.pose_home, cfg.pose_home, cfg.windup_guard,
-                                cfg.workspace_floor_z, cfg.floor_near_table_margin);
+    const auto proj_wind = kin.project_arm_command(
+        q_huge, cfg.pose_home, cfg.pose_home, cfg.windup_guard, cfg.workspace_floor_z,
+        cfg.floor_near_table_margin, cfg.joint_limit_margin);
     EXPECT_TRUE(proj_wind.windup_clamped);
     EXPECT_NEAR(proj_wind.q_safe[0], cfg.pose_home[0] + cfg.windup_guard, kTightTol);
 
@@ -352,11 +352,11 @@ TEST(UrdfKinematicsTest, ControlBarrierWorkspaceShieldBlocksDivesAndAllowsEscape
     q_near_stop[0] = kin.joint_limit(0).high - kNearStopMarginRad;
     JointAngles q_past_stop = q_near_stop;
     q_past_stop[0] += kPastStopExtraRad;
-    const auto proj_lim =
-        kin.project_arm_command(q_past_stop, q_near_stop, q_near_stop, cfg.windup_guard,
-                                cfg.workspace_floor_z, cfg.floor_near_table_margin);
+    const auto proj_lim = kin.project_arm_command(
+        q_past_stop, q_near_stop, q_near_stop, cfg.windup_guard, cfg.workspace_floor_z,
+        cfg.floor_near_table_margin, cfg.joint_limit_margin);
     EXPECT_TRUE(proj_lim.joint_limit_clamped);
-    EXPECT_NEAR(proj_lim.q_safe[0], kin.joint_limit(0).high, kTightTol);
+    EXPECT_NEAR(proj_lim.q_safe[0], kin.joint_limit(0).high - cfg.joint_limit_margin, kTightTol);
 
     const JointAngles q_below{0.0, kBelowFloorJ2Rad, kBelowFloorJ3Rad, kBelowFloorJ4Rad};
     ASSERT_LT(kin.tip_z(q_below), cfg.workspace_floor_z);
@@ -364,14 +364,14 @@ TEST(UrdfKinematicsTest, ControlBarrierWorkspaceShieldBlocksDivesAndAllowsEscape
     ASSERT_GT(kin.tip_z(q_escape), kin.tip_z(q_below));
     const auto proj_esc =
         kin.project_arm_command(q_escape, q_below, q_below, cfg.windup_guard, cfg.workspace_floor_z,
-                                cfg.floor_near_table_margin);
+                                cfg.floor_near_table_margin, cfg.joint_limit_margin);
     EXPECT_FALSE(proj_esc.floor_clamped);
     EXPECT_GT(proj_esc.tip_z_m, kin.tip_z(q_below));
 
     const JointAngles q_deeper{0.0, kDeeperJ2Rad, kBelowFloorJ3Rad, kBelowFloorJ4Rad};
     const auto proj_deeper =
         kin.project_arm_command(q_deeper, q_below, q_below, cfg.windup_guard, cfg.workspace_floor_z,
-                                cfg.floor_near_table_margin);
+                                cfg.floor_near_table_margin, cfg.joint_limit_margin);
     EXPECT_TRUE(proj_deeper.floor_clamped);
     EXPECT_NEAR(proj_deeper.tip_z_m, kin.tip_z(q_below), kTightTol);
 }
@@ -394,7 +394,8 @@ TEST(UrdfKinematicsTest, NegativeSpaceRejectsMalformedUrdfMissingFramesAndNonFin
     EXPECT_THROW((void)kin.tip_z({nan, 0.0, 0.0, 0.0}), ContractViolationError);
     EXPECT_THROW((void)kin.project_arm_command({0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0},
                                                {0.0, 0.0, 0.0, 0.0}, kNegativeWindupRad,
-                                               cfg.workspace_floor_z, cfg.floor_near_table_margin),
+                                               cfg.workspace_floor_z, cfg.floor_near_table_margin,
+                                               cfg.joint_limit_margin),
                  ContractViolationError);
 }
 

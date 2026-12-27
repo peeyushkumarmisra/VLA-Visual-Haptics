@@ -15,6 +15,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
+_DISTURB_SCALES = ("disturb_approach_max", "disturb_grasp_max", "disturb_carry_max")
 _INT_PATTERN = re.compile(r"[+-]?[0-9]+")
 _FLOAT_PATTERN = re.compile(
     r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?[0-9]+[eE][+-]?[0-9]+"
@@ -154,10 +155,11 @@ class ShieldRule(IntEnum):
 
 # TYPED
 class ExecutionMode(IntEnum):
-    """Who drives the arm: the scripted C++ expert or the trained VLA policy."""
+    """Who drives the arm: expert, trained policy, or policy with a labelling expert (DAGGER)."""
 
     EXPERT = 0
     POLICY = 1
+    DAGGER = 2
 
 
 # TYPED
@@ -411,6 +413,25 @@ def _float_list(
     return tuple(require_finite(v, f"{section}.{key}") for v in raw)
 
 
+def _group_sizes(
+    mapping: Mapping[str, Any], key: str, section: str, total: int
+) -> tuple[int, ...]:
+    """
+    Purpose:    Reads how many neighbouring state entries form one token.
+    Input:      mapping Mapping, key str, section str, total int that the sizes must add up to.
+    Output:     tuple of positive ints.
+    Complexity: O(n) time, O(n) memory, n = number of groups.
+    Hazards:    ContractViolationError if a size is no positive int or the sum is not total.
+    """
+    raw = _req(mapping, key, section)
+    # CONTRACT
+    invariant(
+        isinstance(raw, list) and all(type(v) is int and v > 0 for v in raw) and sum(raw) == total,
+        f"{section}.{key} must be positive whole numbers adding up to {total}, got {raw!r}",
+    )
+    return tuple(raw)
+
+
 def _intervals(
     mapping: Mapping[str, Any], key: str, section: str
 ) -> tuple[tuple[float, float], ...]:
@@ -543,6 +564,12 @@ class ExpertSpec:
     policy_action_timeout: float
     policy_home_time: float
     policy_done_tol: float
+    joint_limit_margin: float
+    home_jitter_max: float
+    disturb_approach_max: float
+    disturb_grasp_max: float
+    disturb_carry_max: float
+    disturb_settle_time: float
     max_regrasps: int
     max_fsm_transitions_per_tick: int
     retreat_rise_steps: int
@@ -582,7 +609,7 @@ class PerceptionSpec:
 # TYPED
 @dataclass(frozen=True)
 class SupervisorSpec:
-    """Tunable timeouts/deadbands and fixed Gazebo world coordinates for arena_supervisor."""
+    """Tunable timeouts and fixed Gazebo world coordinates for arena_supervisor."""
 
     episode_timeout: float
     service_wait_timeout: float
@@ -594,10 +621,12 @@ class SupervisorSpec:
     min_rtf_threshold: float
     low_rtf_max_duration: float
     max_consecutive_faults: int
-    action_deadband_ratio: float
     min_tokenizer_bound: float
+    label_block_shift_max: float
     action_limit_margin: float
+    spawn_jitter_xy: float
     spawn_xyz: tuple[float, ...]
+    arm_axis_xy: tuple[float, ...]
     bin_half_extent: float
     entity_fall_z_min: float
     block_damping_ratio: float
@@ -633,6 +662,7 @@ class MlSpec:
     min_num_bins: int
     action_dim: int
     state_dim: int
+    state_groups: tuple[int, ...]
     embed_dim: int
     route_classes: int
     image_size: int
@@ -644,7 +674,9 @@ class MlSpec:
     onnx_atol: float
     imagenet_mean_rgb: tuple[float, ...]
     imagenet_std_rgb: tuple[float, ...]
+    state_center: tuple[float, ...]
     state_scale: tuple[float, ...]
+    state_clip: float
 
 
 def _parse_prompts(raw_prompts: Any) -> dict[PromptId, PromptRuleSpec]:
@@ -754,6 +786,12 @@ def _build_expert_spec(
         policy_action_timeout=_float(exec_tun, "policy_action_timeout", t_sec),
         policy_home_time=_float(exec_tun, "policy_home_time", t_sec),
         policy_done_tol=_float(exec_tun, "policy_done_tol", t_sec),
+        joint_limit_margin=_float(exec_tun, "joint_limit_margin", t_sec),
+        home_jitter_max=_float(exec_tun, "home_jitter_max", t_sec),
+        disturb_approach_max=_float(exec_tun, "disturb_approach_max", t_sec),
+        disturb_grasp_max=_float(exec_tun, "disturb_grasp_max", t_sec),
+        disturb_carry_max=_float(exec_tun, "disturb_carry_max", t_sec),
+        disturb_settle_time=_float(exec_tun, "disturb_settle_time", t_sec),
         max_regrasps=_int(exec_fix, "max_regrasps", f_sec),
         max_fsm_transitions_per_tick=_int(exec_fix, "max_fsm_transitions_per_tick", f_sec),
         retreat_rise_steps=rise_steps,
@@ -803,16 +841,18 @@ def _build_perception_spec(
 
 
 def _build_supervisor_spec(
-    sup_tun: Mapping[str, Any], sup_fix: Mapping[str, Any], xyz_dim: int
+    sup_tun: Mapping[str, Any], sup_fix: Mapping[str, Any], xy_dim: int, xyz_dim: int
 ) -> SupervisorSpec:
     """
     Purpose:    Builds the typed Gazebo supervisor and dataset-audit settings.
     Input:      sup_tun Mapping, tunable block of arena_supervisor.
                 sup_fix Mapping, fixed block of arena_supervisor.
+                xy_dim int, planar coordinate dimension from shared_contracts.fixed.
                 xyz_dim int, 3D coordinate dimension from shared_contracts.fixed.
     Output:     SupervisorSpec, frozen.
     Complexity: O(1) time, O(1) memory.
-    Hazards:    ContractViolationError on a missing key or wrong spawn_xyz length.
+    Hazards:    ContractViolationError on a missing key or wrong spawn_xyz or arm_axis_xy
+                length.
     """
     t_sec = "arena_supervisor.tunable"
     f_sec = "arena_supervisor.fixed"
@@ -827,10 +867,12 @@ def _build_supervisor_spec(
         min_rtf_threshold=_float(sup_tun, "min_rtf_threshold", t_sec),
         low_rtf_max_duration=_float(sup_tun, "low_rtf_max_duration", t_sec),
         max_consecutive_faults=_int(sup_tun, "max_consecutive_faults", t_sec),
-        action_deadband_ratio=_float(sup_tun, "action_deadband_ratio", t_sec),
         min_tokenizer_bound=_float(sup_tun, "min_tokenizer_bound", t_sec),
+        label_block_shift_max=_float(sup_tun, "label_block_shift_max", t_sec),
         action_limit_margin=_float(sup_tun, "action_limit_margin", t_sec),
+        spawn_jitter_xy=_float(sup_tun, "spawn_jitter_xy", t_sec),
         spawn_xyz=_float_list(sup_fix, "spawn_xyz", f_sec, xyz_dim),
+        arm_axis_xy=_float_list(sup_fix, "arm_axis_xy", f_sec, xy_dim),
         bin_half_extent=_float(sup_fix, "bin_half_extent", f_sec),
         entity_fall_z_min=_float(sup_fix, "entity_fall_z_min", f_sec),
         block_damping_ratio=_float(sup_fix, "block_damping_ratio", f_sec),
@@ -876,6 +918,7 @@ def _build_ml_spec(ml_tun: Mapping[str, Any], ml_fix: Mapping[str, Any]) -> MlSp
         min_num_bins=_int(ml_fix, "min_num_bins", f_sec),
         action_dim=_int(ml_fix, "action_dim", f_sec),
         state_dim=state_dim,
+        state_groups=_group_sizes(ml_fix, "state_groups", f_sec, state_dim),
         embed_dim=_int(ml_fix, "embed_dim", f_sec),
         route_classes=_int(ml_fix, "route_classes", f_sec),
         image_size=_int(ml_fix, "image_size", f_sec),
@@ -887,7 +930,9 @@ def _build_ml_spec(ml_tun: Mapping[str, Any], ml_fix: Mapping[str, Any]) -> MlSp
         onnx_atol=_float(ml_fix, "onnx_atol", f_sec),
         imagenet_mean_rgb=_float_list(ml_fix, "imagenet_mean_rgb", f_sec, img_ch),
         imagenet_std_rgb=_float_list(ml_fix, "imagenet_std_rgb", f_sec, img_ch),
+        state_center=_float_list(ml_fix, "state_center", f_sec, state_dim),
         state_scale=_float_list(ml_fix, "state_scale", f_sec, state_dim),
+        state_clip=_float(ml_fix, "state_clip", f_sec),
     )
 
 
@@ -977,7 +1022,8 @@ class SystemConfig:
         """
         Purpose:    Rejects any tunable or fixed combination the robot could not work with: wrong
                     force order, blocks that slip or hold when they should not, soft and stiff too
-                    close, bad timing, bad geometry or inconsistent ML dimensions.
+                    close, bad timing, bad geometry, disturbances the shield would cut or
+                    inconsistent ML dimensions.
         Input:      None, uses the typed fields.
         Output:     None.
         Complexity: O(n) time, O(n) memory, n = number of dataset intervals.
@@ -1044,6 +1090,18 @@ class SystemConfig:
             and self.finger_limits[0] < self.finger_limits[1]
             and (self.finger_limits[1] - self.finger_limits[0]) > faces * self.finger_stop_margin,
             "Invalid finger_limits or finger_stop_margin",
+        )
+        invariant(self.expert.max_policy_step > 0.0, "max_policy_step must be positive")
+        invariant(self.expert.joint_limit_margin >= 0.0, "joint_limit_margin must be >= 0")
+        for name in ("home_jitter_max", *_DISTURB_SCALES):
+            invariant(
+                0.0 <= getattr(self.expert, name) < self.windup_guard,
+                f"{name} must be >= 0 and stay below windup_guard",
+            )
+        invariant(self.expert.disturb_settle_time > 0.0, "disturb_settle_time must be positive")
+        invariant(
+            0.0 <= self.supervisor.spawn_jitter_xy < self.supervisor.bin_half_extent,
+            "spawn_jitter_xy must be >= 0 and below bin_half_extent",
         )
         invariant(
             self.border_margin >= self.perception.min_border_margin,
@@ -1156,7 +1214,7 @@ class SystemConfig:
             ik=_build_ik_spec(ex_tun),
             expert=_build_expert_spec(ex_tun, ex_fix, xy_dim),
             perception=_build_perception_spec(pe_tun, pe_fix),
-            supervisor=_build_supervisor_spec(su_tun, su_fix, xyz_dim),
+            supervisor=_build_supervisor_spec(su_tun, su_fix, xy_dim, xyz_dim),
             ml=_build_ml_spec(ml_tun, ml_fix),
         )
 

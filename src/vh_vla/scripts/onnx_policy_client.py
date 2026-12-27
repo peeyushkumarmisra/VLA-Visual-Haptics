@@ -32,6 +32,7 @@ from vh_vla.ml.tokenizer_and_data import (
 from vh_interfaces.msg import DesiredAction, ExecutorStatus
 
 NS_TO_SEC = 1.0e-9
+DRIVEN_MODES = (ExecutorStatus.MODE_POLICY, ExecutorStatus.MODE_DAGGER)
 PROMPT_ID_TO_NAME = {int(pid): pid.name for pid in PromptId}
 
 
@@ -149,8 +150,8 @@ class OnnxPolicyClientNode(Node):
 
     def _on_policy_tick(self) -> None:
         """
-        Purpose:    Executes one 5 Hz ONNX inference pass when in MODE_POLICY + PHASE_APPROACH,
-                    deadbands zero-motion bins and publishes an episode-tagged DesiredAction.
+        Purpose:    Executes one 5 Hz ONNX inference pass in a policy-driven mode + PHASE_APPROACH,
+                    decodes the action and publishes an episode-tagged DesiredAction.
         Input:      None.
         Output:     None.
         Complexity: O(ONNX forward).
@@ -161,7 +162,7 @@ class OnnxPolicyClientNode(Node):
             img = self.latest_canvas
         if st is None or img is None:
             return
-        if st.mode != ExecutorStatus.MODE_POLICY or st.phase != ExecutorStatus.PHASE_APPROACH:
+        if st.mode not in DRIVEN_MODES or st.phase != ExecutorStatus.PHASE_APPROACH:
             return
 
         now = self.get_clock().now()
@@ -176,7 +177,15 @@ class OnnxPolicyClientNode(Node):
 
         rgb = _image_msg_to_rgb(img, self.cfg.ml.image_channels)
         raw_state = np.array(
-            [*st.q_measured_rad, *st.finger_pos_m, float(st.safe_force_n)], dtype=np.float32
+            [
+                *st.q_measured_rad,
+                *st.finger_pos_m,
+                float(st.safe_force_n),
+                *st.finger_force_n,
+                *st.joint_torque_nm,
+                *st.pad_xyz_m,
+            ],
+            dtype=np.float32,
         )
         self.frame_ring.append(rgb)
         self.state_ring.append(raw_state)
@@ -195,19 +204,15 @@ class OnnxPolicyClientNode(Node):
             "prompt_embedding": self.embeddings[prompt_name][None],
         }
         logits = self.session.run(None, feed)[0]
-        decoded = self.tokenizer.decode(logits[0].argmax(axis=-1))
-
         arm_dof = self.cfg.arm_dof
-        deadband = self.cfg.supervisor.action_deadband_ratio * self.tokenizer.width[:arm_dof]
-        # CONTRACT
-        dq = np.where(np.abs(decoded[:arm_dof]) <= deadband, 0.0, decoded[:arm_dof])
+        action = self.tokenizer.decode_logits(logits[0], arm_dof)
 
         cmd = DesiredAction(check_fields=True)
         cmd.header.stamp = now.to_msg()
         cmd.header.frame_id = "world"
         cmd.episode_id = int(st.episode_id)
-        cmd.delta_q_rad = [float(v) for v in dq]
-        cmd.grip_force_n = float(decoded[arm_dof])
+        cmd.delta_q_rad = [float(v) for v in action[:arm_dof]]
+        cmd.grip_force_n = float(action[arm_dof])
         self.action_pub.publish(cmd)
 
 

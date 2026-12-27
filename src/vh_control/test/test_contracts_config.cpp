@@ -68,6 +68,7 @@ static_assert(static_cast<std::uint8_t>(BinId::kUnknown) == ExecutorStatusMsg::C
 
 static_assert(static_cast<std::uint8_t>(ExecutionMode::kExpert) == ExecutorStatusMsg::MODE_EXPERT);
 static_assert(static_cast<std::uint8_t>(ExecutionMode::kPolicy) == ExecutorStatusMsg::MODE_POLICY);
+static_assert(static_cast<std::uint8_t>(ExecutionMode::kDagger) == ExecutorStatusMsg::MODE_DAGGER);
 
 static_assert(static_cast<std::uint8_t>(EpisodePhase::kIdle) == ExecutorStatusMsg::PHASE_IDLE);
 static_assert(static_cast<std::uint8_t>(EpisodePhase::kHoming) == ExecutorStatusMsg::PHASE_HOMING);

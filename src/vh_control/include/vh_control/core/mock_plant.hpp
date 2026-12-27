@@ -13,9 +13,11 @@
 #include <cstdint>
 #include <random>
 #include <utility>
+#include <vector>
 
 #include "vh_control/core/contracts.hpp"
 #include "vh_control/core/haptic_tracker.hpp"
+#include "vh_control/core/simplex_shield.hpp"
 #include "vh_control/core/system_config.hpp"
 #include "vh_control/core/urdf_kinematics.hpp"
 
@@ -25,9 +27,6 @@ namespace vh_control::core {
 namespace mock_plant_constants {
 
 constexpr double kMinTrajDurationS = 0.02;
-constexpr double kTrajDurationEpsS = 1.0e-6;
-constexpr double kHermiteC1 = 3.0;
-constexpr double kHermiteC2 = 2.0;
 constexpr double kServoLagS = 0.04;
 constexpr double kPedestalCaptureRadiusM = 0.030;
 constexpr double kPedestalCaptureMaxZM = 0.058;
@@ -91,8 +90,7 @@ class MockPlant {
           block_(block),
           rng_(rng_seed),
           q_meas_(cfg_.pose_home),
-          traj_start_q_(cfg_.pose_home),
-          traj_goal_q_(cfg_.pose_home) {}
+          traj_{TrajectoryWaypoint{cfg_.pose_home, {0.0, 0.0, 0.0, 0.0}, 0.0}} {}
 
     /**
      * Purpose:    Starts a new cubic arm trajectory from the current measured joint pose.
@@ -102,10 +100,21 @@ class MockPlant {
      * Hazards:    None.
      */
     void command_trajectory(const JointAngles& goal, double duration_s, double now_s) {
-        traj_start_q_ = q_meas_;
-        traj_goal_q_ = goal;
+        const double end_s = std::max(mock_plant_constants::kMinTrajDurationS, duration_s);
+        follow_path({TrajectoryWaypoint{goal, {0.0, 0.0, 0.0, 0.0}, end_s}}, now_s);
+    }
+
+    /**
+     * Purpose:    Starts a multi-point trajectory from the current measured joint pose.
+     * Input:      points vector of TrajectoryWaypoint with times > 0 and now_s double.
+     * Output:     None.
+     * Complexity: O(P) time and memory, P = points.
+     * Hazards:    None.
+     */
+    void follow_path(const std::vector<TrajectoryWaypoint>& points, double now_s) {
+        traj_.assign(1U, TrajectoryWaypoint{q_meas_, {0.0, 0.0, 0.0, 0.0}, 0.0});
+        traj_.insert(traj_.end(), points.begin(), points.end());
         traj_start_s_ = now_s;
-        traj_duration_s_ = std::max(mock_plant_constants::kMinTrajDurationS, duration_s);
     }
 
     /**
@@ -200,14 +209,10 @@ class MockPlant {
   private:
     void step_arm_servo(double dt_s, double now_s) {
         namespace mp = mock_plant_constants;
-        const double tau = (traj_duration_s_ > mp::kTrajDurationEpsS)
-                               ? std::clamp((now_s - traj_start_s_) / traj_duration_s_, 0.0, 1.0)
-                               : 1.0;
-        const double s = tau * tau * (mp::kHermiteC1 - (mp::kHermiteC2 * tau));
+        const JointAngles q_ref = sample_trajectory(traj_, now_s - traj_start_s_);
         const double alpha = std::clamp(dt_s / (mp::kServoLagS + dt_s), 0.0, 1.0);
         for (std::size_t j = 0; j < kArmDof; ++j) {
-            const double q_ref = traj_start_q_[j] + (s * (traj_goal_q_[j] - traj_start_q_[j]));
-            q_meas_[j] += alpha * (q_ref - q_meas_[j]);
+            q_meas_[j] += alpha * (q_ref[j] - q_meas_[j]);
         }
     }
 
@@ -310,10 +315,8 @@ class MockPlant {
     JointAngles q_meas_{0.0, 0.0, 0.0, 0.0};
     FingerPair fingers_m_{mock_plant_constants::kDefaultInitialFingerM,
                           mock_plant_constants::kDefaultInitialFingerM};
-    JointAngles traj_start_q_{0.0, 0.0, 0.0, 0.0};
-    JointAngles traj_goal_q_{0.0, 0.0, 0.0, 0.0};
+    std::vector<TrajectoryWaypoint> traj_;
     double traj_start_s_{0.0};
-    double traj_duration_s_{mock_plant_constants::kMinTrajDurationS};
 
     bool holding_block_{false};
     bool block_dropped_in_bin_{false};

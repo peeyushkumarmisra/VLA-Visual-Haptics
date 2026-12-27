@@ -476,6 +476,11 @@ ExpertSpec load_expert_spec(const FlatYamlMap& leaves, std::string_view ex_tun,
     exp.policy_action_timeout = req_double(leaves, ex_tun, "policy_action_timeout");
     exp.policy_home_time = req_double(leaves, ex_tun, "policy_home_time");
     exp.policy_done_tol = req_double(leaves, ex_tun, "policy_done_tol");
+    exp.home_jitter_max = req_double(leaves, ex_tun, "home_jitter_max");
+    exp.disturb_approach_max = req_double(leaves, ex_tun, "disturb_approach_max");
+    exp.disturb_grasp_max = req_double(leaves, ex_tun, "disturb_grasp_max");
+    exp.disturb_carry_max = req_double(leaves, ex_tun, "disturb_carry_max");
+    exp.disturb_settle_time = req_double(leaves, ex_tun, "disturb_settle_time");
 
     exp.max_regrasps = req_int(leaves, ex_fix, "max_regrasps");
     exp.max_fsm_transitions_per_tick = req_int(leaves, ex_fix, "max_fsm_transitions_per_tick");
@@ -607,6 +612,12 @@ void SystemConfig::validate() const {
                   expert.min_eps_samples > 0 && expert.max_regrasps >= 0 &&
                   expert.max_fsm_transitions_per_tick > 0 && expert.policy_action_timeout > 0.0,
               "Invalid ExpertSpec settings in params.yaml");
+    invariant(windup_guard > 0.0 && joint_limit_margin >= 0.0 && expert.max_policy_step > 0.0,
+              "windup_guard and max_policy_step must be > 0, joint_limit_margin must be >= 0");
+    invariant(expert.home_jitter_max >= 0.0 && expert.disturb_approach_max >= 0.0 &&
+                  expert.disturb_grasp_max >= 0.0 && expert.disturb_carry_max >= 0.0 &&
+                  expert.disturb_settle_time > 0.0,
+              "Jitter and disturbance sizes must be >= 0 and disturb_settle_time must be > 0");
     invariant(perception.tile_width > 0 && perception.tile_height > 0 &&
                   perception.tile_width == contact_faces * perception.tile_height,
               "Stacked camera tiles must form a square VLA canvas");
@@ -666,6 +677,7 @@ SystemConfig SystemConfig::from_yaml_text(std::string_view yaml_text) {
     cfg.control_rate = req_double(leaves, ex_t, "control_rate");
     cfg.policy_rate = req_double(leaves, ex_t, "policy_rate");
     cfg.windup_guard = req_double(leaves, ex_t, "windup_guard");
+    cfg.joint_limit_margin = req_double(leaves, ex_t, "joint_limit_margin");
     cfg.workspace_floor_z = req_double(leaves, ex_f, "workspace_floor_z");
     cfg.floor_near_table_margin = req_double(leaves, ex_f, "floor_near_table_margin");
     cfg.carry_z = req_double(leaves, ex_f, "carry_z");

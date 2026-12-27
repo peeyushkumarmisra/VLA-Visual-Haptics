@@ -81,6 +81,7 @@ class TestVhInterfaces(unittest.TestCase):
         """
         self.assertEqual(ExecutorStatus.MODE_EXPERT, int(ExecutionMode.EXPERT))
         self.assertEqual(ExecutorStatus.MODE_POLICY, int(ExecutionMode.POLICY))
+        self.assertEqual(ExecutorStatus.MODE_DAGGER, int(ExecutionMode.DAGGER))
 
         self.assertEqual(ExecutorStatus.PHASE_IDLE, int(EpisodePhase.IDLE))
         self.assertEqual(ExecutorStatus.PHASE_HOMING, int(EpisodePhase.HOMING))
@@ -126,6 +127,7 @@ class TestVhInterfaces(unittest.TestCase):
         self.assertEqual(req.PROMPT_P_MASS_1, int(PromptId.P_MASS_1))
         self.assertEqual(req.MODE_EXPERT, int(ExecutionMode.EXPERT))
         self.assertEqual(req.MODE_POLICY, int(ExecutionMode.POLICY))
+        self.assertEqual(req.MODE_DAGGER, int(ExecutionMode.DAGGER))
 
         forbidden_fields = (
             "stiffness",
@@ -158,9 +160,13 @@ class TestVhInterfaces(unittest.TestCase):
             act.delta_q_rad = short_pose
 
         status = ExecutorStatus(check_fields=True)
+        self.assertEqual(len(status.q_ref_rad), self.cfg.arm_dof)
         self.assertEqual(len(status.q_cmd_rad), self.cfg.arm_dof)
         self.assertEqual(len(status.q_measured_rad), self.cfg.arm_dof)
         self.assertEqual(len(status.finger_pos_m), self.cfg.finger_dof)
+        self.assertEqual(len(status.finger_force_n), self.cfg.finger_dof)
+        self.assertEqual(len(status.joint_torque_nm), self.cfg.arm_dof)
+        self.assertEqual(len(status.pad_xyz_m), self.cfg.spatial_xyz_dim)
         self.assertEqual(len(status.windup_clamped), self.cfg.arm_dof)
 
 

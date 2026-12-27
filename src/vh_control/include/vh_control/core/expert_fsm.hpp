@@ -2,6 +2,7 @@
  * expert_fsm.hpp
  * What:  Pure C++17 task-space expert demonstrator FSM with URDF IK waypoints, smooth cubic
  *        reference interpolation, causal W0 contact latching and single-retry slip re-grasp.
+ *        In shadow mode the same steps only label a policy that drives the arm (DAgger).
  * Core:  ExpertFsm
  * Shell: None (pure logic; SimplexExecutorNode drives ticks and publishes ROS trajectories).
  */
@@ -12,11 +13,14 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "vh_control/core/contracts.hpp"
 #include "vh_control/core/haptic_tracker.hpp"
+#include "vh_control/core/simplex_shield.hpp"
 #include "vh_control/core/system_config.hpp"
 #include "vh_control/core/urdf_kinematics.hpp"
 
@@ -47,8 +51,9 @@ struct ExpertTickOutput {
     std::string failure_code;
     JointAngles q_ref_smooth{0.0, 0.0, 0.0, 0.0};
     bool emit_new_trajectory{false};
-    JointAngles trajectory_goal{0.0, 0.0, 0.0, 0.0};
-    double trajectory_duration_s{0.0};
+    std::vector<TrajectoryWaypoint> trajectory;
+    bool following_path{false};
+    double path_elapsed_s{0.0};
     double requested_force_n{0.0};
     bool clear_haptic_reference{false};
     StiffnessClass decided_stiffness{StiffnessClass::kUnknown};
@@ -56,11 +61,72 @@ struct ExpertTickOutput {
     BinId decided_bin{BinId::kUnknown};
     double eps_at_decision{0.0};
     std::uint8_t regrasp_count{0};
+    JointAngles q_label{0.0, 0.0, 0.0, 0.0};
+    bool label_valid{false};
+};
+
+/** What the shadow expert sees while a policy drives the arm. */
+// TYPED
+struct ShadowInput {
+    JointAngles q_cmd{0.0, 0.0, 0.0, 0.0};
+    JointAngles q_measured{0.0, 0.0, 0.0, 0.0};
+    HapticSnapshot haptic{};
+    double requested_force_n{0.0};
+    double applied_force_n{0.0};
 };
 
 /**
- * Deterministic visual-haptic probing and sorting demonstrator driven purely by observable
- * HapticSnapshot evidence and params.yaml timings/geometry.
+ * One arm move: a clean cubic path plus a disturbance that fades in during the move and is steered
+ * back to zero in settle_s after the clean path has ended.
+ */
+// TYPED
+struct ArmMove {
+    JointAngles start{0.0, 0.0, 0.0, 0.0};
+    JointAngles goal{0.0, 0.0, 0.0, 0.0};
+    JointAngles disturbance{0.0, 0.0, 0.0, 0.0};
+    double duration_s{0.0};
+    double settle_s{0.0};
+
+    /**
+     * Purpose:    Returns the clean pose the expert wants at one moment.
+     * Input:      elapsed_s double s since the move started.
+     * Output:     (4,) double rad.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
+    [[nodiscard]] JointAngles clean_pose(double elapsed_s) const;
+
+    /**
+     * Purpose:    Finds how far along the clean path a pose is, as the time of the closest point.
+     * Input:      q (4,) double rad.
+     * Output:     double s in [0, duration_s].
+     * Complexity: O(1) time, O(1) memory. The path is a straight line in joint space.
+     * Hazards:    Returns duration_s when start and goal are the same pose.
+     */
+    [[nodiscard]] double closest_time(const JointAngles& q) const;
+
+    /**
+     * Purpose:    Returns the executed state, clean path plus weighted disturbance.
+     * Input:      elapsed_s double s since the move started.
+     * Output:     TrajectoryWaypoint with position, velocity and elapsed_s.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
+    [[nodiscard]] TrajectoryWaypoint executed_state(double elapsed_s) const;
+
+    /**
+     * Purpose:    Samples the executed path as controller waypoints, start and end included.
+     * Input:      None.
+     * Output:     vector of TrajectoryWaypoint from 0 s to duration_s + settle_s.
+     * Complexity: O(P) time and memory, P = waypoints.
+     * Hazards:    None.
+     */
+    [[nodiscard]] std::vector<TrajectoryWaypoint> sample_path() const;
+};
+
+/**
+ * Visual-haptic probing and sorting demonstrator driven by observable HapticSnapshot evidence and
+ * params.yaml timings/geometry. The same variation_seed always gives the same disturbances.
  */
 class ExpertFsm {
   public:
@@ -89,12 +155,15 @@ class ExpertFsm {
      *             prompt_id PromptId, sorting instruction for this episode.
      *             q_measured JointAngles, current measured 4-DOF arm pose in rad.
      *             now_s double, current monotonic time in s.
+     *             block_xy_m PlanarXY, where the block stands in m.
+     *             variation_seed uint32, 0 = nominal home pose and no disturbance.
      * Output:     None.
-     * Complexity: O(1) time, O(1) memory.
-     * Hazards:    ContractViolationError when already active, prompt is invalid or inputs are NaN.
+     * Complexity: O(I) IK iterations over the four waypoints above the block.
+     * Hazards:    ContractViolationError when already active, prompt is invalid, inputs are NaN or
+     *             the block is out of reach. The FSM keeps its old state in that case.
      */
     void start_episode(std::uint32_t episode_id, PromptId prompt_id, const JointAngles& q_measured,
-                       double now_s);
+                       double now_s, const PlanarXY& block_xy_m, std::uint32_t variation_seed);
 
     /**
      * Purpose:    Advances the expert state machine by one 50 Hz tick and evaluates the smooth
@@ -108,6 +177,37 @@ class ExpertFsm {
      */
     [[nodiscard]] ExpertTickOutput tick(double now_s, const JointAngles& q_measured,
                                         const HapticSnapshot& haptic);
+
+    /**
+     * Purpose:    Turns a just started episode into a shadow: the arm is home, a policy drives it
+     *             and the expert only labels. Steps then advance by arm pose, force and touch.
+     * Input:      q_start (4,) double rad, pose where the policy takes over.
+     *             now_s double, current time in s.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    ContractViolationError unless start_episode was called just before.
+     */
+    void begin_shadow(const JointAngles& q_start, double now_s);
+
+    /**
+     * Purpose:    Advances the shadow by one 50 Hz tick and labels the current state.
+     * Input:      now_s double in s, input ShadowInput with commanded pose, touch and forces.
+     * Output:     ExpertTickOutput. q_label is the pose wanted one policy period ahead,
+     *             requested_force_n the wanted force, q_ref_smooth the closest clean pose.
+     * Complexity: O(1) time (bounded by max_fsm_transitions_per_tick), O(1) amortized memory.
+     * Hazards:    ContractViolationError on NaN/Inf or without begin_shadow. label_valid stays
+     *             false once the block is lost, and while opening for a re-grasp would drop it.
+     */
+    [[nodiscard]] ExpertTickOutput tick_shadow(double now_s, const ShadowInput& input);
+
+    /**
+     * Purpose:    Ends the active episode, so that the next one can start.
+     * Input:      None.
+     * Output:     None.
+     * Complexity: O(1) time, O(1) memory.
+     * Hazards:    None.
+     */
+    void stop() noexcept;
 
     /**
      * Purpose:    Returns the current episode phase.
@@ -137,7 +237,7 @@ class ExpertFsm {
     [[nodiscard]] PromptId prompt_id() const noexcept { return prompt_id_; }
 
     /**
-     * Purpose:    Returns the pre-solved arena joint waypoints.
+     * Purpose:    Returns the arena joint waypoints of the current episode.
      * Input:      None.
      * Output:     const ExpertWaypoints&.
      * Complexity: O(1) time, O(1) memory.
@@ -182,6 +282,11 @@ class ExpertFsm {
 
     [[nodiscard]] static ExpertWaypoints solve_arena_waypoints(const SystemConfig& cfg,
                                                                const UrdfKinematics& kin);
+    static void solve_block_waypoints(const SystemConfig& cfg, const UrdfKinematics& kin,
+                                      const PlanarXY& block_xy_m, ExpertWaypoints* wp);
+    [[nodiscard]] JointAngles draw_offsets(double max_rad);
+    void begin_move(const JointAngles& start, const JointAngles& goal, double duration_s,
+                    double disturb_max_rad, double now_s);
 
     void enter_phase(EpisodePhase next_phase);
     void queue_homing_steps();
@@ -195,11 +300,16 @@ class ExpertFsm {
     [[nodiscard]] bool run_single_fsm_step(double now_s, const JointAngles& q_measured);
     void advance_fsm_queue(double now_s, const JointAngles& q_measured);
     void fail_episode(const std::string& code, const JointAngles& q_measured, double now_s);
+    [[nodiscard]] double move_time_s(double now_s) const;
+    [[nodiscard]] bool shadow_move_done(double relax_s, bool must_reach);
+    [[nodiscard]] bool shadow_force_met() const;
+    [[nodiscard]] std::string shadow_loss_code() const;
+    [[nodiscard]] bool opening_would_drop_block() const;
     [[nodiscard]] static double max_joint_error(const JointAngles& a, const JointAngles& b);
 
     [[nodiscard]] StepAction make_arm_step(const std::string& label, const JointAngles& goal,
-                                           double base_duration_s, bool abort_on_slip = false,
-                                           bool must_reach = true);
+                                           double base_duration_s, double disturb_max_rad = 0.0,
+                                           bool abort_on_slip = false, bool must_reach = true);
     [[nodiscard]] StepAction make_grip_step(const std::string& label, double force_n);
     [[nodiscard]] StepAction make_wait_step(const std::string& label, double duration_s,
                                             bool abort_on_slip = false);
@@ -208,7 +318,10 @@ class ExpertFsm {
 
     SystemConfig cfg_;
     const UrdfKinematics* kin_{nullptr};
+    ExpertWaypoints wp_nominal_{};
     ExpertWaypoints wp_{};
+    std::uint32_t variation_seed_{0};
+    std::mt19937 variation_rng_;
     double motion_time_scale_{0.0};
     double joint_tolerance_rad_{0.0};
 
@@ -223,15 +336,17 @@ class ExpertFsm {
 
     JointAngles latest_q_measured_{0.0, 0.0, 0.0, 0.0};
     HapticSnapshot latest_haptic_{};
-    JointAngles move_start_q_{0.0, 0.0, 0.0, 0.0};
-    JointAngles move_goal_q_{0.0, 0.0, 0.0, 0.0};
+    double latest_now_s_{0.0};
+    ArmMove move_{};
     double move_start_s_{0.0};
-    double move_duration_s_{0.0};
     bool move_interpolating_{false};
 
+    bool shadow_{false};
+    ShadowInput shadow_input_{};
+    double progress_s_{0.0};
+    std::optional<double> path_end_since_s_;
+
     bool tick_emit_traj_{false};
-    JointAngles tick_traj_goal_{0.0, 0.0, 0.0, 0.0};
-    double tick_traj_duration_s_{0.0};
     bool tick_clear_ref_{false};
     double requested_force_n_{0.0};
 

@@ -341,24 +341,24 @@ class UrdfKinematics {
                                         double carry_yaw_rad) const;
 
     /**
-     * Purpose:    50 Hz workspace barrier: clamps wind-up, URDF joint limits and tabletop dives.
+     * Purpose:    50 Hz workspace barrier: clamps wind-up, joint limits with margin and dives.
      * Input:      q_desired (4,) double rad, untrusted command.
      *             q_cmd_prev (4,) double rad, last safe command.
      *             q_measured (4,) double rad.
      *             windup_guard_rad double rad, largest allowed lead over q_measured.
      *             workspace_floor_z_m double m, lowest allowed tip height.
      *             floor_near_table_margin_m double m, margin above floor where yaw also freezes.
+     *             joint_limit_margin_rad double rad, distance kept from every URDF joint limit.
      * Output:     ProjectedArmCommand, safe pose in rad and which limits acted.
      * Complexity: O(d) time, O(1) memory, d = chain depth.
-     * Hazards:    ContractViolationError on NaN, Inf, non-positive guard/margin or non-4-DOF
-     *             chain. Below workspace_floor_z_m, only upward recovery commands pass.
+     * Hazards:    ContractViolationError on NaN, Inf, non-positive guard/floor margin, a limit
+     *             margin that leaves no joint range or non-4-DOF chain. Below workspace_floor_z_m,
+     * only upward recovery commands pass.
      */
-    [[nodiscard]] ProjectedArmCommand project_arm_command(const JointAngles& q_desired,
-                                                          const JointAngles& q_cmd_prev,
-                                                          const JointAngles& q_measured,
-                                                          double windup_guard_rad,
-                                                          double workspace_floor_z_m,
-                                                          double floor_near_table_margin_m) const;
+    [[nodiscard]] ProjectedArmCommand project_arm_command(
+        const JointAngles& q_desired, const JointAngles& q_cmd_prev, const JointAngles& q_measured,
+        double windup_guard_rad, double workspace_floor_z_m, double floor_near_table_margin_m,
+        double joint_limit_margin_rad) const;
 
     /**
      * Purpose:    Turns a rotation into axis times angle, the orientation error for the solver.
@@ -417,17 +417,19 @@ class UrdfKinematics {
     void check_frame_id(int frame_id) const;
 
     /**
-     * Purpose:    First half of the shield: stay near q_measured, then inside URDF joint limits.
+     * Purpose:    First half of the shield: stay near q_measured, then clear of joint limits.
      * Input:      q_in (4,) double rad.
      *             q_measured (4,) double rad.
      *             windup_guard_rad double rad.
+     *             limit_margin_rad double rad, distance kept from every joint limit.
      * Output:     (4,) double rad; windup_clamped and limit_clamped set to true when active.
      * Complexity: O(1) time, O(1) memory.
      * Hazards:    The flags are never reset to false here. Both pointers may be nullptr.
      */
     [[nodiscard]] JointAngles clamp_windup_and_limits(const JointAngles& q_in,
                                                       const JointAngles& q_measured,
-                                                      double windup_guard_rad, bool* windup_clamped,
+                                                      double windup_guard_rad,
+                                                      double limit_margin_rad, bool* windup_clamped,
                                                       bool* limit_clamped) const;
 
     std::string root_link_name_;

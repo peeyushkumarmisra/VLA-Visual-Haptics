@@ -25,10 +25,13 @@
 
 namespace {
 
+using vh_control::core::ArmMove;
 using vh_control::core::BinId;
 using vh_control::core::compute_gripper_efforts;
+using vh_control::core::ContractViolationError;
 using vh_control::core::EpisodePhase;
 using vh_control::core::ExpertFsm;
+using vh_control::core::ExpertTickOutput;
 using vh_control::core::FingerPair;
 using vh_control::core::HapticTracker;
 using vh_control::core::Interval;
@@ -38,6 +41,7 @@ using vh_control::core::kPromptCount;
 using vh_control::core::MassClass;
 using vh_control::core::MockPlant;
 using vh_control::core::MysteryBlockTruth;
+using vh_control::core::PlanarXY;
 using vh_control::core::ProbeStatus;
 using vh_control::core::PromptId;
 using vh_control::core::SafeArmCommand;
@@ -92,6 +96,13 @@ constexpr double kTestRightVelMps = -0.03;
 constexpr double kTestOpenLeftM = 0.019;
 constexpr double kTestOpenRightM = -0.005;
 constexpr double kTestHighForceN = 6.0;
+constexpr std::uint32_t kVariedSeed = 4711U;
+constexpr std::uint32_t kOtherSeed = 4712U;
+constexpr double kBlockJitterM = 0.010;
+constexpr double kHalf = 0.5;
+constexpr double kCubicC1 = 3.0;
+constexpr double kCubicC2 = 2.0;
+constexpr double kPadPosTolM = 1.0e-4;
 
 /**
  * Purpose:    Samples uniformly from a non-empty list of disjoint physical intervals.
@@ -150,6 +161,34 @@ void verify_expert_tick_safety(const SystemConfig& cfg, const MysteryBlockTruth&
     }
 }
 
+/** Block position and disturbance seed of one test episode. */
+struct EpisodeVariation {
+    PlanarXY block_xy_m{0.0, 0.0};
+    std::uint32_t seed{0U};
+};
+
+/**
+ * Purpose:    Checks the executed command against the clean reference on one tick: equal without a
+ *             seed, back together outside moves, and always clear of the joint-limit margin.
+ * Input:      cfg, kin, variation, expert tick output and executed q_cmd.
+ * Output:     None.
+ * Complexity: O(kArmDof) time, O(1) memory.
+ * Hazards:    None.
+ */
+void verify_expert_variation(const SystemConfig& cfg, const UrdfKinematics& kin,
+                             const EpisodeVariation& variation, const ExpertTickOutput& out,
+                             const JointAngles& q_cmd) {
+    const bool must_agree = variation.seed == 0U || out.phase == EpisodePhase::kPinchProbe ||
+                            out.phase == EpisodePhase::kRelease;
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+        ASSERT_GE(q_cmd[j], kin.joint_limit(j).low + cfg.joint_limit_margin - kTightTol);
+        ASSERT_LE(q_cmd[j], kin.joint_limit(j).high - cfg.joint_limit_margin + kTightTol);
+        if (must_agree) {
+            ASSERT_NEAR(q_cmd[j], out.q_ref_smooth[j], kNumericTol) << out.step_label;
+        }
+    }
+}
+
 /**
  * Purpose:    Verifies final classification accuracy, bin landing and 5 Hz smoothness after an
  *             expert episode completes.
@@ -172,14 +211,14 @@ void verify_expert_episode_outcome(const ExpertFsm& expert, const MockPlant& pla
 /**
  * Purpose:    Runs one full closed-loop expert episode on MockPlant and verifies bin accuracy,
  *             zero safety violations and smooth 5 Hz q_cmd deltas.
- * Input:      ep episode index, cfg, kin, expert, tracker, shield and rng.
+ * Input:      ep episode index, cfg, kin, expert, tracker, shield, variation and rng.
  * Output:     None.
  * Complexity: O(T) over episode ticks T <= kMaxExpertTicks.
  * Hazards:    None.
  */
 void run_expert_episode(std::uint32_t ep, const SystemConfig& cfg, const UrdfKinematics& kin,
                         ExpertFsm& expert, HapticTracker& tracker, SimplexShield& shield,
-                        std::mt19937& rng) {
+                        const EpisodeVariation& variation, std::mt19937& rng) {
     const double dt_s = 1.0 / cfg.control_rate;
     const int policy_stride = static_cast<int>(std::llround(cfg.control_rate / cfg.policy_rate));
     const auto prompt = static_cast<PromptId>(ep % static_cast<std::uint32_t>(kPromptCount));
@@ -192,7 +231,8 @@ void run_expert_episode(std::uint32_t ep, const SystemConfig& cfg, const UrdfKin
     MockPlant plant(cfg, kin, block, kExpertPlantSeedOffset + ep);
     tracker.reset();
     shield.reset(plant.q_measured());
-    expert.start_episode(ep + 1U, prompt, plant.q_measured(), 0.0);
+    expert.start_episode(ep + 1U, prompt, plant.q_measured(), 0.0, variation.block_xy_m,
+                         variation.seed);
 
     JointAngles prev_5hz_q_cmd = shield.q_cmd();
     double max_5hz_dq_step = 0.0;
@@ -215,13 +255,15 @@ void run_expert_episode(std::uint32_t ep, const SystemConfig& cfg, const UrdfKin
             tracker.clear_reference();
         }
         if (exp_out.emit_new_trajectory) {
-            const auto goal_cmd = shield.command_arm_waypoint(
-                exp_out.trajectory_goal, plant.q_measured(), exp_out.trajectory_duration_s);
-            plant.command_trajectory(goal_cmd.q_cmd_rad, exp_out.trajectory_duration_s, now_s);
+            const auto path_cmd = shield.command_arm_path(exp_out.trajectory, plant.q_measured());
+            plant.follow_path(path_cmd.trajectory, now_s);
         }
 
         const auto smooth_cmd =
-            shield.command_arm_waypoint(exp_out.q_ref_smooth, plant.q_measured(), dt_s);
+            exp_out.following_path
+                ? shield.track_arm_path(exp_out.path_elapsed_s, plant.q_measured(), dt_s)
+                : shield.command_arm_waypoint(exp_out.q_ref_smooth, plant.q_measured(), dt_s);
+        verify_expert_variation(cfg, kin, variation, exp_out, smooth_cmd.q_cmd_rad);
         const bool in_carry = kin.is_in_carry_zone(plant.q_measured(), cfg.carry_z, cfg.carry_yaw);
         const auto force_cmd =
             shield.step_force(exp_out.requested_force_n, haptic, in_carry, true, now_s);
@@ -238,7 +280,8 @@ void run_expert_episode(std::uint32_t ep, const SystemConfig& cfg, const UrdfKin
         plant.step(dt_s, now_s + dt_s, force_cmd.safe_force_n);
     }
 
-    verify_expert_episode_outcome(expert, plant, block, expected_bin, max_5hz_dq_step);
+    verify_expert_episode_outcome(expert, plant, block, expected_bin,
+                                  variation.seed == 0U ? max_5hz_dq_step : 0.0);
 }
 
 /**
@@ -252,8 +295,8 @@ void verify_chaos_joint_bounds(const SystemConfig& cfg, const UrdfKinematics& ki
                                const JointAngles& q_meas, const JointAngles& q_cmd) {
     for (std::size_t j = 0; j < kArmDof; ++j) {
         ASSERT_TRUE(std::isfinite(q_cmd[j]));
-        ASSERT_GE(q_cmd[j], kin.joint_limit(j).low - kTightTol);
-        ASSERT_LE(q_cmd[j], kin.joint_limit(j).high + kTightTol);
+        ASSERT_GE(q_cmd[j], kin.joint_limit(j).low + cfg.joint_limit_margin - kTightTol);
+        ASSERT_LE(q_cmd[j], kin.joint_limit(j).high - cfg.joint_limit_margin + kTightTol);
         ASSERT_LE(std::abs(q_cmd[j] - q_meas[j]), cfg.windup_guard + kNumericTol);
     }
 }
@@ -390,8 +433,115 @@ TEST(ExpertAndFuzzTest, ExpertSorts120RandomizedTrainAndEvalEpisodesWithZeroSafe
     std::mt19937 rng(kExpertRngSeed);
 
     for (std::uint32_t ep = 0; ep < kExpertEpisodeCount; ++ep) {
-        run_expert_episode(ep, cfg, kin, expert, tracker, shield, rng);
+        const EpisodeVariation nominal{cfg.expert.pedestal_xy, 0U};
+        run_expert_episode(ep, cfg, kin, expert, tracker, shield, nominal, rng);
     }
+}
+
+/**
+ * Purpose:    Proves the expert still sorts every block when the block position, the home pose and
+ *             the path are disturbed, with floor, force and joint-limit margins intact.
+ * Input:      None.
+ * Output:     None.
+ * Complexity: O(E * T) over E = 120 episodes.
+ * Hazards:    None.
+ */
+TEST(ExpertAndFuzzTest, VariedExpertSorts120EpisodesAndStaysInsideFloorAndLimitMargins) {
+    const auto cfg = SystemConfig::from_yaml_file(VH_PARAMS_YAML_PATH);
+    const auto kin = UrdfKinematics::from_urdf_file(VH_TEST_URDF_PATH);
+    ExpertFsm expert(cfg, kin);
+    HapticTracker tracker(cfg);
+    SimplexShield shield(cfg, kin);
+    std::mt19937 rng(kExpertRngSeed);
+    std::uniform_real_distribution<double> offset(-kBlockJitterM, kBlockJitterM);
+
+    for (std::uint32_t ep = 0; ep < kExpertEpisodeCount; ++ep) {
+        const PlanarXY& nominal = cfg.expert.pedestal_xy;
+        const EpisodeVariation varied{{nominal[0] + offset(rng), nominal[1] + offset(rng)},
+                                      ep + 1U};
+        run_expert_episode(ep, cfg, kin, expert, tracker, shield, varied, rng);
+    }
+}
+
+/**
+ * Purpose:    Proves the disturbance starts at zero, reaches full size during the move, is gone
+ *             after disturb_settle_time, and leaves the clean cubic path untouched.
+ * Input:      None.
+ * Output:     None.
+ * Complexity: O(1) time, O(1) memory.
+ * Hazards:    None.
+ */
+TEST(ExpertAndFuzzTest, ArmMoveDisturbanceFadesInAndIsGoneAfterSettling) {
+    const auto cfg = SystemConfig::from_yaml_file(VH_PARAMS_YAML_PATH);
+    const double push = cfg.expert.disturb_approach_max;
+    const ArmMove move{cfg.pose_home,
+                       {0.0, 0.0, 0.0, 0.0},
+                       {push, -push, push, -push},
+                       cfg.expert.pregrasp_duration,
+                       cfg.expert.disturb_settle_time};
+    const double total_s = move.duration_s + move.settle_s;
+    const double half_s = kHalf * move.duration_s;
+    const double blend = kHalf * kHalf * (kCubicC1 - (kCubicC2 * kHalf));
+    const auto path = move.sample_path();
+
+    EXPECT_NEAR(path.back().time_from_start_s, total_s, kTightTol);
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+        const double clean = cfg.pose_home[j] * (1.0 - blend);
+        EXPECT_NEAR(move.clean_pose(half_s)[j], clean, kTightTol);
+        EXPECT_NEAR(path.front().positions[j], move.start[j], kTightTol);
+        EXPECT_NEAR(move.executed_state(half_s).positions[j], clean + move.disturbance[j],
+                    kTightTol);
+        EXPECT_NEAR(move.executed_state(move.duration_s).positions[j],
+                    move.goal[j] + move.disturbance[j], kTightTol);
+        EXPECT_NEAR(path.back().positions[j], move.goal[j], kTightTol);
+        EXPECT_NEAR(path.back().velocities[j], 0.0, kTightTol);
+    }
+}
+
+/**
+ * Purpose:    Proves the first homing path depends only on the seed, seed 0 goes to the nominal
+ *             home, and the waypoints above the block follow block_xy_m.
+ * Input:      None.
+ * Output:     None.
+ * Complexity: O(I) IK iterations.
+ * Hazards:    None.
+ */
+TEST(ExpertAndFuzzTest, SeedFixesTheVariationAndGraspFollowsTheBlock) {
+    const auto cfg = SystemConfig::from_yaml_file(VH_PARAMS_YAML_PATH);
+    const auto kin = UrdfKinematics::from_urdf_file(VH_TEST_URDF_PATH);
+    const PlanarXY& nominal_xy = cfg.expert.pedestal_xy;
+    const auto start = [&](std::uint32_t seed, const PlanarXY& block_xy_m) {
+        ExpertFsm expert(cfg, kin);
+        expert.start_episode(1U, PromptId::kMass0, cfg.pose_home, 0.0, block_xy_m, seed);
+        return expert.waypoints();
+    };
+    const auto nominal = start(0U, nominal_xy);
+    const auto varied = start(kVariedSeed, nominal_xy);
+    const auto repeated = start(kVariedSeed, nominal_xy);
+    const auto other = start(kOtherSeed, nominal_xy);
+    const ExpertFsm untouched(cfg, kin);
+
+    EXPECT_EQ(nominal.home, cfg.pose_home);
+    EXPECT_EQ(nominal.grasp, untouched.waypoints().grasp);
+    EXPECT_EQ(nominal.carry, untouched.waypoints().carry);
+    EXPECT_EQ(varied.home, repeated.home);
+    EXPECT_NE(varied.home, other.home);
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+        EXPECT_LE(std::abs(varied.home[j] - cfg.pose_home[j]), cfg.expert.home_jitter_max);
+    }
+
+    const PlanarXY moved_xy{nominal_xy[0] + kBlockJitterM, nominal_xy[1] - kBlockJitterM};
+    const auto moved = start(0U, moved_xy);
+    const Eigen::Vector3d pad = kin.pad_center_pose(moved.grasp).translation();
+    EXPECT_NEAR(pad.x(), moved_xy[0], kPadPosTolM);
+    EXPECT_NEAR(pad.y(), moved_xy[1], kPadPosTolM);
+    EXPECT_NEAR(pad.z(), cfg.expert.grasp_z, kPadPosTolM);
+    EXPECT_EQ(moved.place_low_blue, nominal.place_low_blue);
+
+    ExpertFsm expert(cfg, kin);
+    EXPECT_THROW(expert.start_episode(1U, PromptId::kMass0, cfg.pose_home, 0.0, {0.0, 0.0}, 0U),
+                 ContractViolationError);
+    EXPECT_TRUE(expert.is_resting());
 }
 
 /**
@@ -413,7 +563,8 @@ TEST(ExpertAndFuzzTest, ExpertFailsWithGripLostWhenBlockSlipsOutDuringCarry) {
     const FingerPair empty_grip{cfg.finger_limits[0], cfg.finger_limits[0]};
 
     shield.reset(plant.q_measured());
-    expert.start_episode(1U, PromptId::kStiff0, plant.q_measured(), 0.0);
+    expert.start_episode(1U, PromptId::kStiff0, plant.q_measured(), 0.0, cfg.expert.pedestal_xy,
+                         0U);
     bool reached_carry = false;
     for (int tick = 0; tick < kMaxExpertTicks && !expert.is_resting(); ++tick) {
         const double now_s = static_cast<double>(tick) * dt_s;
@@ -430,7 +581,8 @@ TEST(ExpertAndFuzzTest, ExpertFailsWithGripLostWhenBlockSlipsOutDuringCarry) {
             tracker.clear_reference();
         }
         if (out.emit_new_trajectory) {
-            plant.command_trajectory(out.trajectory_goal, out.trajectory_duration_s, now_s);
+            plant.follow_path(
+                shield.command_arm_path(out.trajectory, plant.q_measured()).trajectory, now_s);
         }
         const bool in_carry = kin.is_in_carry_zone(plant.q_measured(), cfg.carry_z, cfg.carry_yaw);
         const auto force = shield.step_force(out.requested_force_n, haptic, in_carry, true, now_s);
