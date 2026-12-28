@@ -14,6 +14,14 @@ Built by Piyush Mishra. Building robots? [Message me on LinkedIn](https://www.li
 
 [How the code fits together](docs/ARCHITECTURE.md) · [Design decisions](docs/decisions) · [Run it](#how-to-run)
 
+## The tripwire
+
+A C++ shield sits between the model and the arm. It checks every step and every squeeze, and caps the grip on anything that felt soft.
+
+[![Tripwire 2 of 5. AI proposes, physics checks, robot acts, sensors report. This project asks: Is this grip safe for this object?](media/tripwire.png)](https://github.com/peeyushkumarmisra)
+
+One of five projects that guard the same loop: [Packing](https://github.com/peeyushkumarmisra/Physics-Aware-VLM-Packing) · **VLA** · [Ten controllers](https://github.com/peeyushkumarmisra/Fault-Tolerant-Controllers-Broken-Elbow) · [Navigation](https://github.com/peeyushkumarmisra/Autonomous-Navigation-Security) · [Dissertation](https://github.com/peeyushkumarmisra/Physics-Informed-Manipulator-IDS)
+
 ## Results (Gazebo)
 
 - **81% success on 32 blocks it had never seen** (26 of 32), and **zero drops in a wrong bin**
