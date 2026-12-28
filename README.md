@@ -16,7 +16,7 @@ Built by Piyush Mishra. Building robots? [Message me on LinkedIn](https://www.li
 
 ## The tripwire
 
-A C++ shield sits between the model and the arm. It checks every step and every squeeze, and caps the grip on anything that felt soft.
+A C++ shield sits between the model and the arm. It checks every step and every squeeze, and caps the grip on anything that felt soft and hasn't slipped.
 
 [![Tripwire 2 of 5. AI proposes, physics checks, robot acts, sensors report. This project asks: Is this grip safe for this object?](media/tripwire.png)](https://github.com/peeyushkumarmisra)
 
