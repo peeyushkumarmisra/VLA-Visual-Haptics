@@ -6,7 +6,7 @@ and force readings, with no tactile sensor. On blocks it had never seen, it sort
 
 Built by Piyush Mishra. Building robots? [Message me on LinkedIn](https://www.linkedin.com/in/pkm29).
 
-![ROS 2 Jazzy](https://img.shields.io/badge/ROS_2-Jazzy-14432F) ![Gazebo Harmonic](https://img.shields.io/badge/Gazebo-Harmonic-14432F) ![C++17](https://img.shields.io/badge/C%2B%2B-17-B5532A) ![PyTorch 2.5](https://img.shields.io/badge/PyTorch-2.5-B5532A) [![MIT licence](https://img.shields.io/badge/licence-MIT-E3B94A)](LICENSE)
+[![CI](https://github.com/peeyushkumarmisra/VLA-Visual-Haptics/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/peeyushkumarmisra/VLA-Visual-Haptics/actions/workflows/ci.yml) ![ROS 2 Jazzy](https://img.shields.io/badge/ROS_2-Jazzy-14432F) ![Gazebo Harmonic](https://img.shields.io/badge/Gazebo-Harmonic-14432F) ![C++17](https://img.shields.io/badge/C%2B%2B-17-B5532A) ![PyTorch 2.5](https://img.shields.io/badge/PyTorch-2.5-B5532A) [![MIT licence](https://img.shields.io/badge/licence-MIT-E3B94A)](LICENSE)
 
 ![The trained model sorting blocks from a sentence](media/demo.gif)
 
